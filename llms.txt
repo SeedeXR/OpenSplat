@@ -28,8 +28,8 @@ via CLI flags, `OPENSPLAT_*` env vars, a JSON contract file, or a profile preset
 
 ## Usage
 - Flags: run `opensplat --help`, or see the man page `man/opensplat.1.in`.
-- Resource contract: `--profile {2gb,4gb,6gb,8gb,full-throttle}`, `--max-splats N`,
-  `--image-store {auto,f32,u8}`, `--ram-budget-mb`, `--vram-budget-mb`, `--contract FILE.json`.
+- Resource contract: `--profile {2gb,4gb,6gb,8gb,full-throttle}`, `--max-gaussians N`,
+  `--ram-budget-mb`, `--vram-budget-mb`, `--contract FILE.json`.
 
 ## Optional
 - [Tests](test): doctest unit/regression/integration suites (`-DOPENSPLAT_BUILD_TESTS=ON`).

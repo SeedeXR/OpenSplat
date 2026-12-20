@@ -28,13 +28,15 @@ fi
 [[ -x "$BIN" ]] || { echo "ERROR: $BIN not found. Build first: scripts/build.sh --libtorch <path> (or pass the bin-dir)." >&2; exit 1; }
 [[ -d "$DATASET" ]] || { echo "ERROR: dataset dir not found: $DATASET" >&2; exit 1; }
 
+DATASET="$(cd "$DATASET" && pwd)"  # absolute: the run happens inside $WORK
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 echo ">> Smoke training: $ITERS iters on $DATASET"
-( cd "$WORK" && "$BIN" "$DATASET" -n "$ITERS" )
+# -o explicitly: without it opensplat writes splat.ply next to the input scene.
+( cd "$WORK" && "$BIN" "$DATASET" -n "$ITERS" -o "$WORK/splat.ply" )
 
-if ls "$WORK"/*.ply "$WORK"/*.splat >/dev/null 2>&1; then
-  echo ">> PASS: output produced:"; ls -1 "$WORK"/*.ply "$WORK"/*.splat 2>/dev/null
+if [[ -s "$WORK/splat.ply" ]]; then
+  echo ">> PASS: output produced: $(wc -c < "$WORK/splat.ply") bytes"
 else
   echo ">> FAIL: no .ply/.splat output produced" >&2; exit 1
 fi

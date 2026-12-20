@@ -20,11 +20,12 @@ flowchart TB
         VIS["visualizer (optional)"]
     end
     subgraph io["src/io — dataset loaders"]
-        COL["colmap"]; NS["nerfstudio"]; OSFM["opensfm"]; OMVG["openmvg"]; PIO["point_io"]
+        COL["colmap"]; NS["nerfstudio"]; OSFM["opensfm"]; OMVG["openmvg"]; PIO["point_io"]; ZIP["zip_utils"]
+        IMG["image_store → image_pipeline"]; UND["undistort"]
         ID["input_data → InputData"]
     end
     subgraph model["src/model — gaussian model"]
-        M["model"]; SH["spherical_harmonics"]; OPT["optim_scheduler"]; KD["kdtree_tensor"]
+        M["model"]; SH["spherical_harmonics"]; RAD["rad (.rad export)"]; KD["kdtree_tensor"]
     end
     subgraph render["src/render — projection & loss"]
         PG["project_gaussians"]; RG["rasterize_gaussians"]; SSIM["ssim"]; GS["gsplat.hpp (switch)"]
@@ -32,7 +33,7 @@ flowchart TB
     subgraph rast["rasterizer/ — backends"]
         CUDA["gsplat (CUDA/HIP)"]; CPU["gsplat-cpu"]; MTL["gsplat-metal"]
     end
-    COMMON["src/common — cv_utils · utils · tensor_math · constants"]
+    COMMON["src/common — cv_utils · utils · tensor_math · constants · sysinfo · resource"]
 
     app --> io --> ID --> model
     model --> render --> GS --> rast
@@ -51,11 +52,14 @@ flowchart TB
 
 ### 3.2 IO — `src/io`
 Normalizes heterogeneous inputs into a single `InputData` (`input_data.hpp`): `colmap`,
-`nerfstudio`, `opensfm`, `openmvg` loaders + `point_io` (point-cloud read/write, splat output).
+`nerfstudio`, `opensfm`, `openmvg` loaders + `point_io` (point-cloud read) + `zip_utils` (`.zip`
+input). `image_store` preprocesses every image once (resize, `undistort`, downscale levels) into
+a RAM-capped compressed cache that spills to disk; `image_pipeline` decodes frames on worker
+threads ahead of the training loop.
 
 ### 3.3 Model — `src/model`
 - `model.*` — Gaussian parameters (means, scales, rotations, opacities, SH); init, densify/prune, step.
-- `spherical_harmonics.*` — view-dependent color. `optim_scheduler.*` — LR scheduling.
+- `spherical_harmonics.*` — view-dependent color. `rad.*` — `.rad` scene export.
 - `kdtree_tensor.*` — nanoflann KD-tree for nearest-neighbor queries during init/densification.
 
 ### 3.4 Render — `src/render`

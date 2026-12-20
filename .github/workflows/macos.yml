@@ -21,14 +21,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14] # macos-14 only (Apple Silicon / arm64); macos-13 dropped
-        arch: [arm64]  # macos-14 GitHub runners are arm64-only
-        torch-version: [2.3.1, 2.2.1, 2.1.2] # [2.2.1, 2.2.0, 2.1.2, 2.1.1, 2.1.0, 2.0.0, 1.13.0, 1.12.0]
+        os: [macos-15] # [macos-14, macos-13, macos-12, macos-11]
+        arch: [arm64] # [arm64, x86_64]
+        torch-version: [2.3.1] # [2.2.1, 2.2.0, 2.1.2, 2.1.1, 2.1.0, 2.0.0, 1.13.0, 1.12.0]
         cmake-build-type: [Release] # [Debug, ClangTidy]
-        exclude:
-          - os: macos-14
-            arch: arm64
-            torch-version: 2.1.2
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -110,11 +106,11 @@ jobs:
           ninja
           ls -l .
 
-      # Run tests on a SINGLE cell — macOS 14 (Apple Silicon / arm64), our reference platform.
+      # Run tests on a SINGLE cell — macOS 15 (Apple Silicon / arm64), our reference platform.
       # GitHub macOS runners are the most capacity-constrained, so build only the lightweight
       # unit + regression suites here and skip the heavier integration target (covered on Linux).
       - name: Build And Run Tests
-        if: ${{ matrix.os == 'macos-14' && matrix.arch == 'arm64' && matrix.torch-version == '2.3.1' && matrix.cmake-build-type == 'Release' }}
+        if: ${{ matrix.os == 'macos-15' && matrix.arch == 'arm64' && matrix.torch-version == '2.3.1' && matrix.cmake-build-type == 'Release' }}
         run: |
           set -x
           cd build
@@ -128,7 +124,7 @@ jobs:
           ctest --output-on-failure -E test_integration
 
       - name: Save Artifacts
-        if: ${{ matrix.os == 'macos-14' && matrix.arch == 'arm64' && matrix.torch-version == '2.2.1' && matrix.cmake-build-type == 'Release' }}
+        if: ${{ matrix.os == 'macos-15' && matrix.arch == 'arm64' && matrix.torch-version == '2.3.1' && matrix.cmake-build-type == 'Release' }}
         uses: actions/upload-artifact@v4
         with:
           path: |

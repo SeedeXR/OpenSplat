@@ -8,12 +8,14 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_runtime_api.h>
 #include <hip/hip_cooperative_groups.h>
+#include <hip/hip_fp16.h>
 #else
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_runtime_api.h>
+#include <cuda_fp16.h>
 #endif
 
 #include <cstdio>
@@ -22,6 +24,429 @@
 #include <tuple>
 
 namespace cg = cooperative_groups;
+
+// Fused L1 + DSSIM loss over [H,W,C] images in three kernels:
+// SSIM map + partials (tiled 11-tap blur), loss reduction, and dL/dimage
+
+#define LOSS_BX 16
+#define LOSS_BY 16
+#define LOSS_HALO 5
+#define LOSS_SX (LOSS_BX + 2 * LOSS_HALO)
+#define LOSS_SY (LOSS_BY + 2 * LOSS_HALO)
+#define LOSS_C1 0.0001f
+#define LOSS_C2 0.0009f
+
+// 11-tap gaussian (sigma 1.5), matches the SSIM reference window
+__device__ __constant__ float lossGauss[11] = {
+    0.001028380123898387f, 0.0075987582094967365f, 0.036000773310661316f,
+    0.10936068743467331f, 0.21300552785396576f, 0.26601171493530273f,
+    0.21300552785396576f, 0.10936068743467331f, 0.036000773310661316f,
+    0.0075987582094967365f, 0.001028380123898387f};
+
+// Ground truth may be float [0,1] or uint8 [0,255]
+__device__ __forceinline__ float gt_unit(float v){ return v; }
+__device__ __forceinline__ float gt_unit(uint8_t v){ return static_cast<float>(v) * (1.0f / 255.0f); }
+
+template <typename T>
+__device__ __forceinline__ float loss_pix(
+    const T* __restrict__ img, int y, int x, int c, int H, int W, int C
+){
+    if (x < 0 || x >= W || y < 0 || y >= H) return 0.0f;
+    return gt_unit(img[(y * W + x) * C + c]);
+}
+
+// A pixel participates in the unmasked loss only away from the blur border
+__device__ __forceinline__ bool loss_valid(int y, int x, int H, int W, bool validPad){
+    if (!validPad || H <= 10 || W <= 10) return true;
+    return x >= LOSS_HALO && x < W - LOSS_HALO && y >= LOSS_HALO && y < H - LOSS_HALO;
+}
+
+template <typename GtT>
+__global__ void fused_loss_fwd_kernel(
+    const int H, const int W, const int C,
+    const float* __restrict__ rendered,
+    const GtT* __restrict__ gt,
+    float* __restrict__ ssimMap, // [H,W] channel mean
+    __half* __restrict__ pMu,    // [H,W,C] each, or nullptr
+    __half* __restrict__ pS1,
+    __half* __restrict__ pS12
+){
+    const int px = blockIdx.x * LOSS_BX + threadIdx.x;
+    const int py = blockIdx.y * LOSS_BY + threadIdx.y;
+    const int tileX = blockIdx.x * LOSS_BX;
+    const int tileY = blockIdx.y * LOSS_BY;
+
+    __shared__ float sTile[LOSS_SY][LOSS_SX][2];
+    __shared__ float sConv[LOSS_SY][LOSS_BX][5];
+
+    float ssimSum = 0.0f;
+    for (int c = 0; c < C; c++){
+        // Load tile + halo
+        {
+            const int tileSize = LOSS_SY * LOSS_SX;
+            const int threads = LOSS_BX * LOSS_BY;
+            const int tRank = threadIdx.y * LOSS_BX + threadIdx.x;
+            for (int tid = tRank; tid < tileSize; tid += threads){
+                const int ly = tid / LOSS_SX;
+                const int lx = tid % LOSS_SX;
+                const int gy = tileY + ly - LOSS_HALO;
+                const int gx = tileX + lx - LOSS_HALO;
+                sTile[ly][lx][0] = loss_pix(rendered, gy, gx, c, H, W, C);
+                sTile[ly][lx][1] = loss_pix(gt, gy, gx, c, H, W, C);
+            }
+        }
+        __syncthreads();
+
+        // Horizontal pass: accumulate moments; each thread covers two rows
+        {
+            const int lx = threadIdx.x + LOSS_HALO;
+            for (int pass = 0; pass < 2; pass++){
+                const int ly = threadIdx.y + pass * LOSS_BY;
+                if (ly >= LOSS_SY) break;
+                float sX = 0.f, sX2 = 0.f, sY = 0.f, sY2 = 0.f, sXY = 0.f;
+                #pragma unroll
+                for (int d = -LOSS_HALO; d <= LOSS_HALO; d++){
+                    const float w = lossGauss[LOSS_HALO + d];
+                    const float x = sTile[ly][lx + d][0];
+                    const float y = sTile[ly][lx + d][1];
+                    sX += x * w;
+                    sX2 += x * x * w;
+                    sY += y * w;
+                    sY2 += y * y * w;
+                    sXY += x * y * w;
+                }
+                sConv[ly][threadIdx.x][0] = sX;
+                sConv[ly][threadIdx.x][1] = sX2;
+                sConv[ly][threadIdx.x][2] = sY;
+                sConv[ly][threadIdx.x][3] = sY2;
+                sConv[ly][threadIdx.x][4] = sXY;
+            }
+        }
+        __syncthreads();
+
+        // Vertical pass + SSIM + partials
+        if (px < W && py < H){
+            const int ly = threadIdx.y + LOSS_HALO;
+            const int lx = threadIdx.x;
+            float m0 = 0.f, m1 = 0.f, m2 = 0.f, m3 = 0.f, m4 = 0.f;
+            #pragma unroll
+            for (int d = -LOSS_HALO; d <= LOSS_HALO; d++){
+                const float w = lossGauss[LOSS_HALO + d];
+                const float* row = sConv[ly + d][lx];
+                m0 += row[0] * w;
+                m1 += row[1] * w;
+                m2 += row[2] * w;
+                m3 += row[3] * w;
+                m4 += row[4] * w;
+            }
+            const float muX = m0;
+            const float muY = m2;
+            const float sigmaX = m1 - muX * muX;
+            const float sigmaY = m3 - muY * muY;
+            const float sigmaXY = m4 - muX * muY;
+
+            const float A = muX * muX + muY * muY + LOSS_C1;
+            const float B = sigmaX + sigmaY + LOSS_C2;
+            const float Cc = 2.f * muX * muY + LOSS_C1;
+            const float Dc = 2.f * sigmaXY + LOSS_C2;
+            const float s = (Cc * Dc) / (A * B);
+            ssimSum += s;
+
+            if (pMu){
+                const int idx = (py * W + px) * C + c;
+                const float dMu = (muY * 2.f * Dc) / (A * B) - (muY * 2.f * Cc) / (A * B)
+                                - (muX * 2.f * Cc * Dc) / (A * A * B) + (muX * 2.f * Cc * Dc) / (A * B * B);
+                pMu[idx] = __float2half(dMu);
+                pS1[idx] = __float2half((-Cc * Dc) / (A * B * B));
+                pS12[idx] = __float2half((2.f * Cc) / (A * B));
+            }
+        }
+        __syncthreads();
+    }
+
+    if (px < W && py < H){
+        ssimMap[py * W + px] = ssimSum / static_cast<float>(C);
+    }
+}
+
+// Reduces the combined loss over pixels: out[0] += sum of gate * ((1-w)*sum_c|d_c| + C*w*(1-ssim)),
+// out[1] += sum of gate. The gate is the mask value or the valid-padding indicator.
+template <typename GtT>
+__global__ void fused_loss_reduce_kernel(
+    const int H, const int W, const int C,
+    const float* __restrict__ rendered,
+    const GtT* __restrict__ gt,
+    const float* __restrict__ ssimMap,
+    const float* __restrict__ mask, // nullptr when unmasked
+    const float ssimWeight,
+    const bool validPad,
+    float* __restrict__ out
+){
+    const int numPix = H * W;
+    float lossSum = 0.0f;
+    float gateSum = 0.0f;
+    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < numPix; p += blockDim.x * gridDim.x){
+        const int y = p / W;
+        const int x = p % W;
+        float gate;
+        if (mask){
+            gate = mask[p];
+        }else{
+            gate = loss_valid(y, x, H, W, validPad) ? 1.0f : 0.0f;
+        }
+        if (gate != 0.0f){
+            float l1 = 0.0f;
+            for (int c = 0; c < C; c++){
+                l1 += fabsf(rendered[p * C + c] - gt_unit(gt[p * C + c]));
+            }
+            const float contrib = (1.0f - ssimWeight) * l1
+                                + static_cast<float>(C) * ssimWeight * (1.0f - ssimMap[p]);
+            lossSum += gate * contrib;
+            gateSum += gate;
+        }
+    }
+
+    __shared__ float sLoss[256];
+    __shared__ float sGate[256];
+    sLoss[threadIdx.x] = lossSum;
+    sGate[threadIdx.x] = gateSum;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1){
+        if (threadIdx.x < stride){
+            sLoss[threadIdx.x] += sLoss[threadIdx.x + stride];
+            sGate[threadIdx.x] += sGate[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0){
+        atomicAdd(&out[0], sLoss[0]);
+        atomicAdd(&out[1], sGate[0]);
+    }
+}
+
+// out[0] = loss, out[1] = normalization denominator (gateSum * C)
+__global__ void fused_loss_finalize_kernel(const int C, float* __restrict__ out){
+    const float denom = out[1] * static_cast<float>(C) + 1e-8f;
+    out[0] = out[0] / denom;
+    out[1] = denom;
+}
+
+template <typename GtT>
+__global__ void fused_loss_bwd_kernel(
+    const int H, const int W, const int C,
+    const float ssimWeight,
+    const bool validPad,
+    const float* __restrict__ rendered,
+    const GtT* __restrict__ gt,
+    const float* __restrict__ mask, // nullptr when unmasked
+    const __half* __restrict__ pMu,
+    const __half* __restrict__ pS1,
+    const __half* __restrict__ pS12,
+    const float* __restrict__ stats, // stats[1] = denominator
+    const float* __restrict__ vLoss,
+    float* __restrict__ vRendered
+){
+    const int px = blockIdx.x * LOSS_BX + threadIdx.x;
+    const int py = blockIdx.y * LOSS_BY + threadIdx.y;
+    const int tileX = blockIdx.x * LOSS_BX;
+    const int tileY = blockIdx.y * LOSS_BY;
+    const float chainScale = vLoss[0] / stats[1];
+
+    __shared__ float sData[LOSS_SY][LOSS_SX][3];
+    __shared__ float sConv[LOSS_SY][LOSS_BX][3];
+
+    for (int c = 0; c < C; c++){
+        float p1 = 0.f, p2 = 0.f;
+        if (px < W && py < H){
+            p1 = rendered[(py * W + px) * C + c];
+            p2 = gt_unit(gt[(py * W + px) * C + c]);
+        }
+
+        // Load the chain-weighted partials for the tile + halo
+        {
+            const int tileSize = LOSS_SY * LOSS_SX;
+            const int threads = LOSS_BX * LOSS_BY;
+            const int tRank = threadIdx.y * LOSS_BX + threadIdx.x;
+            for (int tid = tRank; tid < tileSize; tid += threads){
+                const int ly = tid / LOSS_SX;
+                const int lx = tid % LOSS_SX;
+                const int gy = tileY + ly - LOSS_HALO;
+                const int gx = tileX + lx - LOSS_HALO;
+                float chain = 0.0f;
+                if (gx >= 0 && gx < W && gy >= 0 && gy < H){
+                    const float gate = mask ? mask[gy * W + gx]
+                                            : (loss_valid(gy, gx, H, W, validPad) ? 1.0f : 0.0f);
+                    chain = -ssimWeight * gate * chainScale;
+                }
+                const int idx = (gy * W + gx) * C + c;
+                const bool inside = gx >= 0 && gx < W && gy >= 0 && gy < H;
+                sData[ly][lx][0] = inside ? __half2float(pMu[idx]) * chain : 0.0f;
+                sData[ly][lx][1] = inside ? __half2float(pS1[idx]) * chain : 0.0f;
+                sData[ly][lx][2] = inside ? __half2float(pS12[idx]) * chain : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // Horizontal pass
+        {
+            const int lx = threadIdx.x + LOSS_HALO;
+            for (int pass = 0; pass < 2; pass++){
+                const int ly = threadIdx.y + pass * LOSS_BY;
+                if (ly >= LOSS_SY) break;
+                float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+                #pragma unroll
+                for (int d = -LOSS_HALO; d <= LOSS_HALO; d++){
+                    const float w = lossGauss[LOSS_HALO + d];
+                    a0 += sData[ly][lx + d][0] * w;
+                    a1 += sData[ly][lx + d][1] * w;
+                    a2 += sData[ly][lx + d][2] * w;
+                }
+                sConv[ly][threadIdx.x][0] = a0;
+                sConv[ly][threadIdx.x][1] = a1;
+                sConv[ly][threadIdx.x][2] = a2;
+            }
+        }
+        __syncthreads();
+
+        // Vertical pass + L1 term
+        if (px < W && py < H){
+            const int ly = threadIdx.y + LOSS_HALO;
+            const int lx = threadIdx.x;
+            float s0 = 0.f, s1 = 0.f, s2 = 0.f;
+            #pragma unroll
+            for (int d = -LOSS_HALO; d <= LOSS_HALO; d++){
+                const float w = lossGauss[LOSS_HALO + d];
+                const float* row = sConv[ly + d][lx];
+                s0 += row[0] * w;
+                s1 += row[1] * w;
+                s2 += row[2] * w;
+            }
+            const float gradSsim = s0 + 2.f * p1 * s1 + p2 * s2;
+
+            const float gate = mask ? mask[py * W + px]
+                                    : (loss_valid(py, px, H, W, validPad) ? 1.0f : 0.0f);
+            const float sign = (p1 == p2) ? 0.0f : copysignf(1.0f, p1 - p2);
+            const float gradL1 = (1.0f - ssimWeight) * sign * gate * chainScale;
+
+            vRendered[(py * W + px) * C + c] = gradSsim + gradL1;
+        }
+        __syncthreads();
+    }
+}
+
+template <typename GtT>
+static std::tuple<torch::Tensor, torch::Tensor> fused_loss_forward_impl(
+    const torch::Tensor &rendered,
+    const GtT* gt,
+    const torch::Tensor &mask,
+    const float ssim_weight,
+    const bool valid_padding,
+    const bool want_grad
+){
+    const int H = rendered.size(0);
+    const int W = rendered.size(1);
+    const int C = rendered.size(2);
+    const bool hasMask = mask.defined() && mask.numel() > 0;
+    if (hasMask){ CHECK_INPUT(mask); }
+
+    auto opts = rendered.options();
+    torch::Tensor ssimMap = torch::empty({H, W}, opts);
+    torch::Tensor partials = want_grad
+        ? torch::empty({3, static_cast<long long>(H) * W * C}, opts.dtype(torch::kHalf))
+        : torch::empty({0}, opts.dtype(torch::kHalf));
+    __half* pBase = want_grad ? reinterpret_cast<__half*>(partials.data_ptr<at::Half>()) : nullptr;
+    const long long planeSize = static_cast<long long>(H) * W * C;
+
+    const dim3 block(LOSS_BX, LOSS_BY);
+    const dim3 grid((W + LOSS_BX - 1) / LOSS_BX, (H + LOSS_BY - 1) / LOSS_BY);
+    fused_loss_fwd_kernel<GtT><<<grid, block>>>(
+        H, W, C,
+        rendered.data_ptr<float>(), gt,
+        ssimMap.data_ptr<float>(),
+        pBase, pBase ? pBase + planeSize : nullptr, pBase ? pBase + 2 * planeSize : nullptr
+    );
+
+    torch::Tensor stats = torch::zeros({2}, opts);
+    const int numPix = H * W;
+    const int reduceBlocks = (std::min)(1024, (numPix + 255) / 256);
+    fused_loss_reduce_kernel<GtT><<<reduceBlocks, 256>>>(
+        H, W, C,
+        rendered.data_ptr<float>(), gt,
+        ssimMap.data_ptr<float>(),
+        hasMask ? mask.data_ptr<float>() : nullptr,
+        ssim_weight, valid_padding,
+        stats.data_ptr<float>()
+    );
+    fused_loss_finalize_kernel<<<1, 1>>>(C, stats.data_ptr<float>());
+
+    return std::make_tuple(stats, partials);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> fused_loss_forward_tensor(
+    const torch::Tensor &rendered,
+    const torch::Tensor &gt,
+    const torch::Tensor &mask,
+    const float ssim_weight,
+    const bool valid_padding,
+    const bool want_grad
+){
+    CHECK_INPUT(rendered);
+    CHECK_INPUT(gt);
+    if (gt.scalar_type() == torch::kU8){
+        return fused_loss_forward_impl<uint8_t>(rendered, gt.data_ptr<uint8_t>(), mask, ssim_weight, valid_padding, want_grad);
+    }
+    return fused_loss_forward_impl<float>(rendered, gt.data_ptr<float>(), mask, ssim_weight, valid_padding, want_grad);
+}
+
+template <typename GtT>
+static torch::Tensor fused_loss_backward_impl(
+    const torch::Tensor &rendered,
+    const GtT* gt,
+    const torch::Tensor &mask,
+    const torch::Tensor &partials,
+    const torch::Tensor &stats,
+    const torch::Tensor &v_loss,
+    const float ssim_weight,
+    const bool valid_padding
+){
+    const int H = rendered.size(0);
+    const int W = rendered.size(1);
+    const int C = rendered.size(2);
+    const bool hasMask = mask.defined() && mask.numel() > 0;
+
+    torch::Tensor vRendered = torch::empty_like(rendered);
+    const __half* pBase = reinterpret_cast<const __half*>(partials.data_ptr<at::Half>());
+    const long long planeSize = static_cast<long long>(H) * W * C;
+
+    const dim3 block(LOSS_BX, LOSS_BY);
+    const dim3 grid((W + LOSS_BX - 1) / LOSS_BX, (H + LOSS_BY - 1) / LOSS_BY);
+    fused_loss_bwd_kernel<GtT><<<grid, block>>>(
+        H, W, C, ssim_weight, valid_padding,
+        rendered.data_ptr<float>(), gt,
+        hasMask ? mask.data_ptr<float>() : nullptr,
+        pBase, pBase + planeSize, pBase + 2 * planeSize,
+        stats.data_ptr<float>(),
+        v_loss.data_ptr<float>(),
+        vRendered.data_ptr<float>()
+    );
+    return vRendered;
+}
+
+torch::Tensor fused_loss_backward_tensor(
+    const torch::Tensor &rendered,
+    const torch::Tensor &gt,
+    const torch::Tensor &mask,
+    const torch::Tensor &partials,
+    const torch::Tensor &stats,
+    const torch::Tensor &v_loss,
+    const float ssim_weight,
+    const bool valid_padding
+){
+    if (gt.scalar_type() == torch::kU8){
+        return fused_loss_backward_impl<uint8_t>(rendered, gt.data_ptr<uint8_t>(), mask, partials, stats, v_loss, ssim_weight, valid_padding);
+    }
+    return fused_loss_backward_impl<float>(rendered, gt.data_ptr<float>(), mask, partials, stats, v_loss, ssim_weight, valid_padding);
+}
 
 __global__ void compute_cov2d_bounds_kernel(
     const unsigned num_pts, const float* __restrict__ covs2d, float* __restrict__ conics, float* __restrict__ radii
@@ -318,11 +743,15 @@ std::tuple<torch::Tensor, torch::Tensor> map_gaussian_to_intersects_tensor(
 }
 
 torch::Tensor get_tile_bin_edges_tensor(
-    int num_intersects, const torch::Tensor &isect_ids_sorted
+    int num_intersects, const torch::Tensor &isect_ids_sorted,
+    const std::tuple<int, int, int> tile_bounds
 ) {
     CHECK_INPUT(isect_ids_sorted);
+    // Indexed by tile id, so it must cover every tile even when few
+    // gaussians intersect the image
+    const int num_tiles = std::get<0>(tile_bounds) * std::get<1>(tile_bounds);
     torch::Tensor tile_bins = torch::zeros(
-        {num_intersects, 2}, isect_ids_sorted.options().dtype(torch::kInt32)
+        {num_tiles, 2}, isect_ids_sorted.options().dtype(torch::kInt32)
     );
     get_tile_bin_edges<<<
         (num_intersects + N_THREADS - 1) / N_THREADS,
@@ -579,7 +1008,11 @@ std::
         const torch::Tensor &final_Ts,
         const torch::Tensor &final_idx,
         const torch::Tensor &v_output, // dL_dout_color
-        const torch::Tensor &v_output_alpha // dL_dout_alpha
+        const torch::Tensor &v_output_alpha, // dL_dout_alpha
+        const torch::Tensor &error_map, // [H,W] or empty
+        const torch::Tensor &edge_map, // [H,W] or empty
+        const torch::Tensor &densification_info, // [4,N] accumulated in place, or empty
+        const torch::Tensor &v_xy_abs // [N,2] accumulated in place, or empty
     ) {
 
     CHECK_INPUT(xys);
@@ -594,6 +1027,25 @@ std::
     }
 
     const int num_points = xys.size(0);
+
+    if (densification_info.numel() > 0){
+        CHECK_INPUT(densification_info);
+        if (densification_info.size(0) != 4 || densification_info.size(1) != num_points){
+            AT_ERROR("densification_info must have dimensions (4, num_points)");
+        }
+    }
+    if (v_xy_abs.numel() > 0){
+        CHECK_INPUT(v_xy_abs);
+        if (v_xy_abs.size(0) != num_points || v_xy_abs.size(1) != 2){
+            AT_ERROR("v_xy_abs must have dimensions (num_points, 2)");
+        }
+    }
+    if (error_map.numel() > 0){
+        CHECK_INPUT(error_map);
+        if (error_map.numel() != img_height * img_width){
+            AT_ERROR("error_map must have img_height * img_width elements");
+        }
+    }
     const dim3 tile_bounds = {
         (img_width + BLOCK_X - 1) / BLOCK_X,
         (img_height + BLOCK_Y - 1) / BLOCK_Y,
@@ -612,6 +1064,7 @@ std::
     rasterize_backward_kernel<<<tile_bounds, block>>>(
         tile_bounds,
         img_size,
+        num_points,
         gaussians_ids_sorted.contiguous().data_ptr<int>(),
         (int2 *)tile_bins.contiguous().data_ptr<int>(),
         (float2 *)xys.contiguous().data_ptr<float>(),
@@ -623,10 +1076,14 @@ std::
         final_idx.contiguous().data_ptr<int>(),
         (float3 *)v_output.contiguous().data_ptr<float>(),
         v_output_alpha.contiguous().data_ptr<float>(),
+        error_map.numel() > 0 ? error_map.data_ptr<float>() : nullptr,
+        edge_map.numel() > 0 ? edge_map.data_ptr<float>() : nullptr,
         (float2 *)v_xy.contiguous().data_ptr<float>(),
+        v_xy_abs.numel() > 0 ? (float2 *)v_xy_abs.data_ptr<float>() : nullptr,
         (float3 *)v_conic.contiguous().data_ptr<float>(),
         (float3 *)v_colors.contiguous().data_ptr<float>(),
-        v_opacity.contiguous().data_ptr<float>()
+        v_opacity.contiguous().data_ptr<float>(),
+        densification_info.numel() > 0 ? densification_info.data_ptr<float>() : nullptr
     );
 
     return std::make_tuple(v_xy, v_conic, v_colors, v_opacity);

@@ -7,13 +7,11 @@
 #include <opencv2/imgproc.hpp>
 
 cv::Mat imreadRGB(const std::string &filename);
-void imwriteRGB(const std::string &filename, const cv::Mat &image);
-cv::Mat floatNxNtensorToMat(const torch::Tensor &t);
-torch::Tensor floatNxNMatToTensor(const cv::Mat &m);
+// Accepts uint8 [H,W,3] in [0,255] or float [H,W,3] in [0,1]
 cv::Mat tensorToImage(const torch::Tensor &t);
+// [H,W,3] uint8 tensor owning a copy of the image
 torch::Tensor imageToTensor(const cv::Mat &image);
-// Owning uint8 HWC tensor (no normalization). Used by the resource-aware
-// image store (4x less host RAM than the float32 path) — see src/common/resource.hpp.
-torch::Tensor imageToU8Tensor(const cv::Mat &image);
+// float [0,1] view of an image tensor (no-op for float input)
+torch::Tensor toUnitFloat(const torch::Tensor &img);
 
 #endif

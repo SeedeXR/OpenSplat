@@ -47,23 +47,15 @@ TEST_CASE("named profile presets set the RAM budget and are tagged 'profile'") {
     CHECK(c.source["ram_budget_mb"] == "profile");
 }
 
-TEST_CASE("full-throttle removes the gaussian cap and keeps the fast f32 store") {
+TEST_CASE("full-throttle removes the gaussian cap") {
     Overrides cli = none(); cli.profile = "full-throttle"; cli.profile_set = true;
     Contract c = resolvePolicy(desktop8gb(), scene(128), cli, none(), none());
     CHECK(c.maxGaussians == 0);                 // unbounded
-    CHECK(c.imageStore == ImageStore::F32);
 }
 
-TEST_CASE("image store auto: U8 chosen when f32 preload would bust the budget") {
-    // 2 GB budget, 128 big images -> f32 (~1.4GB baseline + ~2.4GB images) busts it.
-    Overrides cli = none(); cli.profile = "2gb"; cli.profile_set = true;
-    Contract c = resolvePolicy(desktop8gb(), scene(128, 1920, 1080), cli, none(), none());
-    CHECK(c.imageStore == ImageStore::U8);
-}
-
-TEST_CASE("image store auto: F32 kept when the scene fits comfortably") {
-    Contract c = resolvePolicy(desktop8gb(), scene(8), none(), none(), none());
-    CHECK(c.imageStore == ImageStore::F32);     // 8 imgs ~ 113 MB, fits 7 GB
+TEST_CASE("image RAM estimate is the uint8 decode size") {
+    Contract c = resolvePolicy(desktop8gb(), scene(128, 1920, 1080), none(), none(), none());
+    CHECK(c.estPreloadRamMB == preloadRamMB(scene(128, 1920, 1080), 1));
 }
 
 TEST_CASE("max gaussians derived from VRAM budget with headroom") {
@@ -89,23 +81,11 @@ TEST_CASE("override precedence: CLI > env > JSON > auto") {
     CHECK(resolvePolicy(desktop8gb(), scene(8), none(), none(), js).source["max_gaussians"] == "json");
 }
 
-TEST_CASE("explicit image-store override beats the auto heuristic") {
-    Overrides cli = none(); cli.imageStore = "u8"; cli.imageStore_set = true;
-    Contract c = resolvePolicy(desktop8gb(), scene(8), cli, none(), none());  // would auto-pick f32
-    CHECK(c.imageStore == ImageStore::U8);
-    CHECK(c.source["image_store"] == "cli");
-}
-
-TEST_CASE("auto-downscale fits a huge scene into a tiny budget, clamped by min-render-px") {
+TEST_CASE("a tiny RAM budget never auto-downscales (images spill to disk instead)") {
     HardwareInfo hw; hw.ramTotalMB = 2048; hw.ramAvailMB = 2048; hw.cpuCores = 4;
-    hw.hasCuda = false;
-    // 400 images @ 4946x3286 (Mip-NeRF bicycle class): even u8 is enormous.
     Contract c = resolvePolicy(hw, scene(400, 4946, 3286), none(), none(), none());
-    CHECK(c.downscaleFromContract);
-    CHECK(c.downscaleFactor > 1.0f);
-    // never downscale past the quality guard: render long side stays >= min_render_px
-    int renderLong = (int)(4946 / c.downscaleFactor);
-    CHECK(renderLong >= c.minRenderPx);
+    CHECK_FALSE(c.downscaleFromContract);
+    CHECK(c.downscaleFactor == 1.0f);
 }
 
 TEST_CASE("min-render-px is overridable") {
@@ -122,7 +102,6 @@ TEST_CASE("JSON contract parses every field") {
         "ram_budget_mb": 6000,
         "vram_budget_mb": 4000,
         "max_gaussians": 500000,
-        "image_store": "u8",
         "min_render_px": 320,
         "downscale_factor": 2
     })", &err);
@@ -131,7 +110,6 @@ TEST_CASE("JSON contract parses every field") {
     CHECK(o.ramBudgetMB_set);      CHECK(o.ramBudgetMB == 6000);
     CHECK(o.vramBudgetMB_set);     CHECK(o.vramBudgetMB == 4000);
     CHECK(o.maxGaussians_set);     CHECK(o.maxGaussians == 500000);
-    CHECK(o.imageStore_set);       CHECK(o.imageStore == "u8");
     CHECK(o.minRenderPx_set);      CHECK(o.minRenderPx == 320);
     CHECK(o.downscaleFactor_set);  CHECK(o.downscaleFactor == doctest::Approx(2.0f));
 }
@@ -149,5 +127,5 @@ TEST_CASE("a partial JSON contract only sets the fields it lists") {
     Overrides o = overridesFromJsonString(R"({"max_gaussians": 250000})", &err);
     CHECK(err.empty());
     CHECK(o.maxGaussians_set);   CHECK(o.maxGaussians == 250000);
-    CHECK_FALSE(o.profile_set);  CHECK_FALSE(o.imageStore_set);
+    CHECK_FALSE(o.profile_set);  CHECK_FALSE(o.ramBudgetMB_set);
 }

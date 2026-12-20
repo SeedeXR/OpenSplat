@@ -22,7 +22,7 @@ mindmap
     model
       gaussian model
       spherical_harmonics
-      optim_scheduler
+      rad export
       kdtree_tensor
     render
       project_gaussians

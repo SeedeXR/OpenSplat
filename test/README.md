@@ -10,13 +10,15 @@ test/
 │   ├── test_utils.cpp            (InfiniteRandomIterator, parallel_for; header-only, no Torch)
 │   ├── test_tensor_math.cpp      (quat/rodrigues/rotation matrices, pose scaling)
 │   ├── test_ssim.cpp             (SSIM(x,x)=1, dissimilar<1, symmetry)
-│   ├── test_optim_scheduler.cpp  (log-linear LR schedule endpoints/midpoint/monotonicity)
 │   ├── test_kdtree.cpp           (PointsTensor::scales nearest-neighbour spacing)
-│   └── test_cv_utils.cpp         (tensor <-> cv::Mat roundtrips)
+│   ├── test_cv_utils.cpp         (tensor <-> cv::Mat roundtrips, uint8 images, toUnitFloat)
+│   └── test_resource.cpp         (process-contract policy + JSON/env parsing)
 ├── regression/        # locked-in numeric behaviour (characterization) + per-bug tests
 │   └── test_regression_math.cpp
 ├── integration/       # modules wired together (CPU backend)
-│   └── test_pipeline.cpp         (PLY roundtrip; COLMAP load — DATA-GATED)
+│   ├── train_short.hpp           (scaled-down opensplat training loop shared by both suites)
+│   ├── test_pipeline.cpp         (COLMAP load + 60-step CPU train incl. densify — DATA-GATED)
+│   └── test_pipeline_cuda.cpp    (CUDA build only: GPU train + --max-gaussians budget)
 └── fixtures/          # tiny committed inputs (large data: scripts/fetch_test_data.sh)
 ```
 
@@ -47,8 +49,8 @@ OPENSPLAT_TEST_DATA=data/db/drjohnson ctest --test-dir build -R test_integration
   and writes to a local `profiles/` dir, separate from correctness tests here.
 
 > Status: unit suites cover the leaf math/IO/utility modules (`tensor_math`, `ssim`,
-> `optim_scheduler`, `kdtree_tensor`, `cv_utils`, `utils`), plus regression characterization
-> and an integration suite (PLY roundtrip + data-gated COLMAP load). **Not yet compiled/run on
+> `kdtree_tensor`, `cv_utils`, `utils`, `resource`), plus regression characterization
+> and an integration suite (data-gated COLMAP load + short CPU training run). **Not yet compiled/run on
 > the 16 GB dev machine** (needs LibTorch+OpenCV) — CI / first run is the authoritative check.
 > Modules tied to the GPU backends (`model`, `project_gaussians`, `rasterize_gaussians`,
 > `spherical_harmonics`) are exercised via the integration pipeline; dedicated unit tests for

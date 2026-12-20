@@ -34,7 +34,7 @@ function(add_opensplat_test name)
         list(APPEND _libs pthread)
     endif()
     target_link_libraries(${name} PRIVATE ${_libs})
-    set_property(TARGET ${name} PROPERTY CXX_STANDARD 17)
+    set_property(TARGET ${name} PROPERTY CXX_STANDARD ${OPENSPLAT_CXX_STANDARD})
     if(T_WORKING_DIR)
         add_test(NAME ${name} COMMAND ${name} WORKING_DIRECTORY ${T_WORKING_DIR})
     else()
@@ -49,8 +49,8 @@ endfunction()
 # --- Unit tests -------------------------------------------------------------
 add_opensplat_test(test_utils            NO_TORCH SOURCES unit/test_utils.cpp)
 add_opensplat_test(test_tensor_math      SOURCES unit/test_tensor_math.cpp     ${SRC}/common/tensor_math.cpp)
-add_opensplat_test(test_ssim             SOURCES unit/test_ssim.cpp            ${SRC}/render/ssim.cpp)
-add_opensplat_test(test_optim_scheduler  SOURCES unit/test_optim_scheduler.cpp ${SRC}/model/optim_scheduler.cpp)
+add_opensplat_test(test_ssim             SOURCES unit/test_ssim.cpp            ${SRC}/render/ssim.cpp
+                                         LIBS gsplat_cpu)
 add_opensplat_test(test_kdtree           SOURCES unit/test_kdtree.cpp          ${SRC}/model/kdtree_tensor.cpp
                                          LIBS nanoflann::nanoflann)
 # Link the same OpenCV_LIBS the main opensplat target uses. (cv_utils.cpp also references
@@ -64,7 +64,7 @@ add_opensplat_test(test_resource         NO_TORCH SOURCES unit/test_resource.cpp
 
 # --- Regression / characterization -----------------------------------------
 add_opensplat_test(test_regression_math  SOURCES regression/test_regression_math.cpp
-                                         ${SRC}/common/tensor_math.cpp ${SRC}/model/optim_scheduler.cpp)
+                                         ${SRC}/common/tensor_math.cpp)
 add_opensplat_test(test_regression_resource NO_TORCH SOURCES regression/test_regression_resource.cpp
                                          ${SRC}/common/resource.cpp
                                          LIBS nlohmann_json::nlohmann_json)
@@ -83,7 +83,7 @@ endforeach()
 # (ctest's default CWD is the build tree). Override the scene with env OPENSPLAT_TEST_DATA.
 add_opensplat_test(test_integration HEAVY
     SOURCES integration/test_pipeline.cpp ${CORE_SRC}
-    LIBS gsplat_cpu ${OpenCV_LIBS} nlohmann_json::nlohmann_json nanoflann::nanoflann ${STDPPFS_LIBRARY}
+    LIBS gsplat_cpu ${OpenCV_LIBS} nlohmann_json::nlohmann_json nanoflann::nanoflann miniz spz::spz ${STDPPFS_LIBRARY}
     WORKING_DIR ${CMAKE_SOURCE_DIR})
 
 # CUDA integration test — only in a CUDA build. Recompiles CORE_SRC with USE_CUDA
@@ -94,7 +94,7 @@ if(GPU_RUNTIME STREQUAL "CUDA")
     # rasterizer symbols (apply() branches on device), so link gsplat AND gsplat_cpu.
     add_opensplat_test(test_integration_cuda HEAVY
         SOURCES integration/test_pipeline_cuda.cpp ${CORE_SRC}
-        LIBS gsplat gsplat_cpu ${GPU_LIBRARIES} ${OpenCV_LIBS} nlohmann_json::nlohmann_json nanoflann::nanoflann ${STDPPFS_LIBRARY}
+        LIBS gsplat gsplat_cpu ${GPU_LIBRARIES} ${OpenCV_LIBS} nlohmann_json::nlohmann_json nanoflann::nanoflann miniz spz::spz ${STDPPFS_LIBRARY}
         WORKING_DIR ${CMAKE_SOURCE_DIR})
     target_compile_definitions(test_integration_cuda PRIVATE USE_CUDA)
     target_include_directories(test_integration_cuda PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

@@ -5,7 +5,6 @@
 #include <string>
 #include <fstream>
 #include <unordered_map>
-#include <opencv2/calib3d.hpp>
 #include <torch/torch.h>
 
 enum CameraType { Perspective };
@@ -20,10 +19,14 @@ struct Camera{
     float k1 = 0;
     float k2 = 0;
     float k3 = 0;
+    float k4 = 0;
+    float k5 = 0;
+    float k6 = 0;
     float p1 = 0;
     float p2 = 0;
     torch::Tensor camToWorld;
     std::string filePath = "";
+    std::string maskPath = "";
     CameraType cameraType = CameraType::Perspective;
 
     Camera(){};
@@ -35,18 +38,11 @@ struct Camera{
         camToWorld(camToWorld), filePath(filePath) {}
     torch::Tensor getIntrinsicsMatrix();
     bool hasDistortionParameters();
-    std::vector<float> undistortionParameters();
-    torch::Tensor getImage(int downscaleFactor);
-    // Returns the (downscaled) GT image as float32 directly on `device`. Cheaper
-    // than getImage(d).to(device) when the host store is uint8 (see .cpp).
-    torch::Tensor getImageToDevice(int downscaleFactor, const torch::Device &device);
 
-    void loadImage(float downscaleFactor, bool storeU8 = false);
     torch::Tensor K;
-    torch::Tensor image;
-    bool storedU8 = false; // when true, `image` is uint8 HWC [0,255]; getImage() converts to float
-
-    std::unordered_map<int, torch::Tensor> imagePyramids;
+    // Pixels are not kept here; the ImageStore decodes them on demand by imageId
+    int imageId = -1;
+    bool hasMask = false;
 };
 
 struct Points{
@@ -63,7 +59,7 @@ struct InputData{
 
     void saveCameras(const std::string &filename, bool keepCrs);
 };
-// The colmapImageSourcePath is only used in Colmap. In other methods, this path is ignored.
-InputData inputDataFromX(const std::string& projectRoot, const std::string& colmapImageSourcePath = "");
+InputData inputDataFromX(const std::string &projectRoot);
+std::string findMaskPath(const std::string &imagePath, const std::string &projectRoot);
 
 #endif

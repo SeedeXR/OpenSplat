@@ -35,12 +35,7 @@ const long long VRAM_BASELINE_MB = 600;
 
 // Fraction of the budget we allow a fixed estimate to consume before switching
 // strategy. Headroom absorbs estimate error + transient spikes.
-static constexpr double RAM_SAFETY = 0.85;     // host RAM fit (image store / downscale)
 static constexpr double VRAM_HEADROOM = 0.85;  // VRAM left for activations atop the gaussian cap
-
-std::string imageStoreName(ImageStore s) {
-    return s == ImageStore::U8 ? "u8" : "f32";
-}
 
 // ---- small helpers --------------------------------------------------------
 static std::string lower(std::string s) {
@@ -158,8 +153,7 @@ Overrides overridesFromEnv() {
     if (const char *v = envs("OPENSPLAT_PROFILE")) { o.profile = v; o.profile_set = true; }
     if (const char *v = envs("OPENSPLAT_RAM_BUDGET_MB")) { o.ramBudgetMB = atoll(v); o.ramBudgetMB_set = true; }
     if (const char *v = envs("OPENSPLAT_VRAM_BUDGET_MB")) { o.vramBudgetMB = atoll(v); o.vramBudgetMB_set = true; }
-    if (const char *v = envs("OPENSPLAT_MAX_SPLATS")) { o.maxGaussians = atoll(v); o.maxGaussians_set = true; }
-    if (const char *v = envs("OPENSPLAT_IMAGE_STORE")) { o.imageStore = v; o.imageStore_set = true; }
+    if (const char *v = envs("OPENSPLAT_MAX_GAUSSIANS")) { o.maxGaussians = atoll(v); o.maxGaussians_set = true; }
     if (const char *v = envs("OPENSPLAT_MIN_RENDER_PX")) { o.minRenderPx = atoi(v); o.minRenderPx_set = true; }
     if (const char *v = envs("OPENSPLAT_DOWNSCALE_FACTOR")) { o.downscaleFactor = (float)atof(v); o.downscaleFactor_set = true; }
     return o;
@@ -177,7 +171,6 @@ static Overrides parseJson(const nlohmann::json &j) {
     geti("ram_budget_mb", o.ramBudgetMB, o.ramBudgetMB_set);
     geti("vram_budget_mb", o.vramBudgetMB, o.vramBudgetMB_set);
     geti("max_gaussians", o.maxGaussians, o.maxGaussians_set);
-    getstr("image_store", o.imageStore, o.imageStore_set);
     if (j.contains("min_render_px") && j["min_render_px"].is_number()) {
         o.minRenderPx = j["min_render_px"].get<int>(); o.minRenderPx_set = true;
     }
@@ -251,23 +244,9 @@ Contract resolvePolicy(const HardwareInfo &hw, const SceneInfo &scene,
     c.vramBudgetMB = pickInt(&Overrides::vramBudgetMB_set, &Overrides::vramBudgetMB,
                              "vram_budget_mb", autoVram, vramSrc);
 
-    // 4. image store (host RAM strategy). U8 is 4x smaller, no quality loss.
-    const long long estF32 = preloadRamMB(scene, 4);
-    const long long estU8  = preloadRamMB(scene, 1);
-    std::string storeStr = pickStr(&Overrides::imageStore_set, &Overrides::imageStore,
-                                   "image_store", "auto", "auto");
-    std::string ls = lower(storeStr);
-    if (ls == "u8")        c.imageStore = ImageStore::U8;
-    else if (ls == "f32")  c.imageStore = ImageStore::F32;
-    else {  // auto
-        // keep the fast F32 path only if it comfortably fits the budget
-        long long f32Need = RUNTIME_BASELINE_MB + estF32;
-        if (full || (c.ramBudgetMB > 0 && f32Need <= (long long)(c.ramBudgetMB * RAM_SAFETY)))
-            c.imageStore = ImageStore::F32;
-        else
-            c.imageStore = ImageStore::U8;
-    }
-    c.estPreloadRamMB = (c.imageStore == ImageStore::U8) ? estU8 : estF32;
+    // 4. image RAM estimate. Images live in a compressed cache and are decoded to uint8,
+    //    so the uint8 size is a conservative upper bound on the host footprint.
+    c.estPreloadRamMB = preloadRamMB(scene, 1);
 
     // 5. max gaussians (VRAM cap). Reserve baseline + activation headroom.
     long long autoMax = 0;  // 0 == unbounded
@@ -288,39 +267,13 @@ Contract resolvePolicy(const HardwareInfo &hw, const SceneInfo &scene,
     c.minRenderPx = (int)pickInt(&Overrides::minRenderPx_set, &Overrides::minRenderPx,
                                  "min_render_px", 400, "default");
 
-    // 7. downscale factor. Explicit override wins; otherwise auto only steps it
-    //    up when even U8 preload would not fit, and never past the min-render guard.
+    // 7. downscale factor: explicit override only. No RAM auto-fit: images live in a compressed
+    //    cache that spills to disk, so a RAM budget never forces a lower training resolution.
     //    (float field is handled explicitly to preserve CLI>env>JSON precedence.)
     if (cli.downscaleFactor_set)       { c.downscaleFactor = cli.downscaleFactor; c.source["downscale_factor"] = "cli"; c.downscaleFromContract = true; }
     else if (env.downscaleFactor_set)  { c.downscaleFactor = env.downscaleFactor; c.source["downscale_factor"] = "env"; c.downscaleFromContract = true; }
     else if (json.downscaleFactor_set) { c.downscaleFactor = json.downscaleFactor; c.source["downscale_factor"] = "json"; c.downscaleFromContract = true; }
-    else {
-        c.downscaleFactor = 1.0f;
-        c.source["downscale_factor"] = "default";
-        // auto-fit: only if U8 still busts the RAM budget, increase downscale by powers of 2.
-        if (!full && c.ramBudgetMB > 0 && scene.repWidth > 0) {
-            long long need = RUNTIME_BASELINE_MB + c.estPreloadRamMB;
-            float ds = 1.0f;
-            int longSide = std::max(scene.repWidth, scene.repHeight);
-            // guardPx >= 1 so a user-supplied min_render_px <= 0 can't make the render-size
-            // condition always-true; ds < 64 is a hard backstop (>64x downscale is never sensible).
-            // Together these guarantee the loop terminates even when the budget < baseline.
-            const int guardPx = std::max(c.minRenderPx, 1);
-            while (need > (long long)(c.ramBudgetMB * RAM_SAFETY)
-                   && (longSide / (ds * 2.0f)) >= guardPx
-                   && ds < 64.0f) {
-                ds *= 2.0f;
-                // preload scales ~1/ds^2
-                need = RUNTIME_BASELINE_MB + (long long)(c.estPreloadRamMB / (ds * ds));
-            }
-            if (ds > 1.0f) {
-                c.downscaleFactor = ds;
-                c.downscaleFromContract = true;
-                c.source["downscale_factor"] = "auto";
-                c.estPreloadRamMB = (long long)(c.estPreloadRamMB / (ds * ds));
-            }
-        }
-    }
+    else { c.downscaleFactor = 1.0f; c.source["downscale_factor"] = "default"; }
 
     return c;
 }
@@ -340,8 +293,7 @@ void printContract(const Contract &c, const HardwareInfo &hw, const SceneInfo &s
     std::cout << "profile:        " << c.profile << "  [" << src("profile") << "]\n";
     std::cout << "ram budget:     " << c.ramBudgetMB << " MB  [" << src("ram_budget_mb") << "]\n";
     std::cout << "vram budget:    " << c.vramBudgetMB << " MB  [" << src("vram_budget_mb") << "]\n";
-    std::cout << "image store:    " << imageStoreName(c.imageStore) << "  [" << src("image_store")
-              << "]  (est preload " << c.estPreloadRamMB << " MB)\n";
+    std::cout << "image RAM est:  " << c.estPreloadRamMB << " MB (uint8 upper bound; compressed cache)\n";
     std::cout << "max gaussians:  " << (c.maxGaussians ? std::to_string(c.maxGaussians) : std::string("unbounded"))
               << "  [" << src("max_gaussians") << "]";
     if (c.estVramAtCapMB) std::cout << "  (~" << c.estVramAtCapMB << " MB VRAM at cap)";

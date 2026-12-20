@@ -5,7 +5,12 @@
 #include "utils.hpp"
 #include "cv_utils.hpp"
 #include "constants.hpp"
+#include "zip_utils.hpp"
+#include "image_store.hpp"
+#include "image_pipeline.hpp"
+#include "sysinfo.hpp"
 #include "resource.hpp"
+#include <chrono>
 #include <cxxopts.hpp>
 
 #ifdef USE_VISUALIZATION
@@ -19,48 +24,45 @@ int main(int argc, char *argv[]){
     cxxopts::Options options("opensplat", "Open Source 3D Gaussian Splats generator - " APP_VERSION);
     options.add_options()
         ("i,input", "Path to nerfstudio project", cxxopts::value<std::string>())
-        ("o,output", "Path where to save output scene", cxxopts::value<std::string>()->default_value("splat.ply"))
+        ("o,output", "Path where to save output scene (default: splat.ply next to the input)", cxxopts::value<std::string>()->default_value("splat.ply"))
+        ("output-cameras", "Path where to save a cameras JSON file", cxxopts::value<std::string>()->default_value(""))
         ("s,save-every", "Save output scene every these many steps (set to -1 to disable)", cxxopts::value<int>()->default_value("-1"))
         ("resume", "Resume training from this PLY file", cxxopts::value<std::string>()->default_value(""))
         ("val", "Withhold a camera shot for validating the scene loss")
         ("val-image", "Filename of the image to withhold for validating scene loss", cxxopts::value<std::string>()->default_value("random"))
         ("val-render", "Path of the directory where to render validation images", cxxopts::value<std::string>()->default_value(""))
-        ("keep-crs", "Retain the project input's coordinate reference system")
+        ("center", "Center the model at the origin")
         ("cpu", "Force CPU execution")
         
         ("n,num-iters", "Number of iterations to run", cxxopts::value<int>()->default_value("30000"))
         ("d,downscale-factor", "Scale input images by this factor.", cxxopts::value<float>()->default_value("1"))
-        ("num-downscales", "Number of images downscales to use. After being scaled by [downscale-factor], images are initially scaled by a further (2^[num-downscales]) and the scale is increased every [resolution-schedule]", cxxopts::value<int>()->default_value("2"))
+        ("num-downscales", "Number of images downscales to use. After being scaled by [downscale-factor], images are initially scaled by a further (2^[num-downscales]) and the scale is increased every [resolution-schedule]", cxxopts::value<int>()->default_value("0"))
         ("resolution-schedule", "Double the image resolution every these many steps", cxxopts::value<int>()->default_value("3000"))
         ("sh-degree", "Maximum spherical harmonics degree (must be > 0)", cxxopts::value<int>()->default_value("3"))
         ("sh-degree-interval", "Increase the number of spherical harmonics degree after these many steps (will not exceed [sh-degree])", cxxopts::value<int>()->default_value("1000"))
         ("ssim-weight", "Weight to apply to the structural similarity loss. Set to zero to use least absolute deviation (L1) loss only", cxxopts::value<float>()->default_value("0.2"))
-        ("refine-every", "Split/duplicate/prune gaussians every these many steps", cxxopts::value<int>()->default_value("100"))
-        ("warmup-length", "Split/duplicate/prune gaussians only after these many steps", cxxopts::value<int>()->default_value("500"))
-        ("reset-alpha-every", "Reset the opacity values of gaussians after these many refinements (not steps)", cxxopts::value<int>()->default_value("30"))
-        ("densify-grad-thresh", "Threshold of the positional gradient norm (magnitude of the loss function) which when exceeded leads to a gaussian split/duplication", cxxopts::value<float>()->default_value("0.0002"))
-        ("densify-size-thresh", "Gaussians' scales below this threshold are duplicated, otherwise split", cxxopts::value<float>()->default_value("0.01"))
-        ("stop-screen-size-at", "Stop splitting gaussians that are larger than [split-screen-size] after these many steps", cxxopts::value<int>()->default_value("4000"))
-        ("split-screen-size", "Split gaussians that are larger than this percentage of screen space", cxxopts::value<float>()->default_value("0.05"))
-        ("colmap-image-path", "Override the default image path for COLMAP-based input", cxxopts::value<std::string>()->default_value(""))
+        ("refine-every", "Densify/prune gaussians every these many steps", cxxopts::value<int>()->default_value("500"))
+        ("densify-from", "Start densifying gaussians after these many steps", cxxopts::value<int>()->default_value("500"))
+        ("densify-until", "Stop densifying gaussians after these many steps (-1 = min(15000, half of num-iters))", cxxopts::value<int>()->default_value("-1"))
+        ("loss-thresh", "High-error pixel threshold on the normalized L1 map for multi-view scoring", cxxopts::value<float>()->default_value("0.1"))
+        ("no-edge-guidance", "Disable Canny edge weighting of the densification importance", cxxopts::value<bool>()->default_value("false"))
+        ("max-gaussians", "Maximum number of gaussians (0 = unlimited)", cxxopts::value<int>()->default_value("5000000"))
+        ("no-masks", "Ignore image masks even when present", cxxopts::value<bool>()->default_value("false"))
 
         // ---- Resource-aware process contract (CLI > env OPENSPLAT_* > --contract JSON > auto) ----
         ("profile", "Resource profile: auto | 2gb | 4gb | 6gb | 8gb | full-throttle", cxxopts::value<std::string>()->default_value(""))
         ("contract", "Path to a JSON process-contract file overriding resource policy", cxxopts::value<std::string>()->default_value(""))
-        ("ram-budget-mb", "Host RAM budget in MB (0 = auto-detect)", cxxopts::value<long long>()->default_value("0"))
-        ("vram-budget-mb", "GPU VRAM budget in MB (0 = auto-detect)", cxxopts::value<long long>()->default_value("0"))
-        ("max-splats", "Soft cap on gaussian count to bound VRAM: pauses densification once exceeded; final count may overshoot by up to one densification batch (0 = unbounded)", cxxopts::value<long long>()->default_value("0"))
-        ("image-store", "Host image store: auto | f32 | u8 (u8 uses ~4x less RAM)", cxxopts::value<std::string>()->default_value(""))
+        ("ram-budget-mb", "Host RAM budget in MB; caps the compressed image cache (0 = auto-detect)", cxxopts::value<long long>()->default_value("0"))
+        ("vram-budget-mb", "GPU VRAM budget in MB; derives a gaussian cap (0 = auto-detect)", cxxopts::value<long long>()->default_value("0"))
         ("min-render-px", "Warn if the render's long side falls below this (quality guard)", cxxopts::value<int>()->default_value("0"))
 #ifdef USE_VISUALIZATION
         ("has-visualization", "Show the visualization steps of training", cxxopts::value<bool>()->default_value("0"))
 #endif
-
         ("h,help", "Print usage")
         ("version", "Print version")
         ;
     options.parse_positional({ "input" });
-    options.positional_help("[colmap/nerfstudio/opensfm/odm/openmvg project path]");
+    options.positional_help("[colmap/nerfstudio/opensfm/odx/openmvg project path or .zip archive]");
     cxxopts::ParseResult result;
     try {
         result = options.parse(argc, argv);
@@ -82,14 +84,24 @@ int main(int argc, char *argv[]){
 
 
     const std::string projectRoot = result["input"].as<std::string>();
-    const std::string outputScene = result["output"].as<std::string>();
-    const int saveEvery = result["save-every"].as<int>(); 
+    // Default outputs and temporary directories go next to the input scene
+    // (for a .zip, next to the archive)
+    fs::path sceneDir = fs::absolute(fs::path(projectRoot));
+    if (sceneDir.filename().empty()) sceneDir = sceneDir.parent_path();
+    sceneDir = sceneDir.parent_path();
+
+    std::string outputScene = result["output"].as<std::string>();
+    if (result.count("output") == 0){
+        outputScene = (sceneDir / outputScene).string();
+    }
+    const std::string outputCameras = result["output-cameras"].as<std::string>();
+    const int saveEvery = result["save-every"].as<int>();
     const std::string resume = result["resume"].as<std::string>();
     const bool validate = result.count("val") > 0 || result.count("val-render") > 0;
     const std::string valImage = result["val-image"].as<std::string>();
     const std::string valRender = result["val-render"].as<std::string>();
     if (!valRender.empty() && !fs::exists(valRender)) fs::create_directories(valRender);
-    const bool keepCrs = result.count("keep-crs") > 0;
+    const bool keepCrs = result.count("center") == 0;
     const float downScaleFactor = (std::max)(result["downscale-factor"].as<float>(), 1.0f);
     const int numIters = result["num-iters"].as<int>();
     const int numDownscales = result["num-downscales"].as<int>();
@@ -98,16 +110,16 @@ int main(int argc, char *argv[]){
     const int shDegreeInterval = result["sh-degree-interval"].as<int>();
     const float ssimWeight = result["ssim-weight"].as<float>();
     const int refineEvery = result["refine-every"].as<int>();
-    const int warmupLength = result["warmup-length"].as<int>();
-    const int resetAlphaEvery = result["reset-alpha-every"].as<int>();
-    const float densifyGradThresh = result["densify-grad-thresh"].as<float>();
-    const float densifySizeThresh = result["densify-size-thresh"].as<float>();
-    const int stopScreenSizeAt = result["stop-screen-size-at"].as<int>();
-    const float splitScreenSize = result["split-screen-size"].as<float>();
-    const std::string colmapImageSourcePath = result["colmap-image-path"].as<std::string>();
-#ifdef USE_VISUALIZATION
-    const bool hasVisualization = result["has-visualization"].as<bool>();
-#endif
+    const int densifyFrom = result["densify-from"].as<int>();
+    int densifyUntil = result["densify-until"].as<int>();
+    if (densifyUntil < 0) densifyUntil = (std::min)(15000, result["num-iters"].as<int>() / 2);
+    const float lossThresh = result["loss-thresh"].as<float>();
+    const int maxGaussians = result["max-gaussians"].as<int>();
+    const bool noMasks = result["no-masks"].as<bool>();
+    #ifdef USE_VISUALIZATION
+        const bool hasVisualization = result["has-visualization"].as<bool>();
+    #endif
+
     torch::Device device = torch::kCPU;
     int displayStep = 10;
 
@@ -129,7 +141,18 @@ int main(int argc, char *argv[]){
 #endif
 
     try{
-        InputData inputData = inputDataFromX(projectRoot, colmapImageSourcePath);
+        std::string projectPath = projectRoot;
+        if (isZipArchive(projectRoot)) projectPath = extractZipToCache(projectRoot, sceneDir.string());
+        InputData inputData = inputDataFromX(projectPath);
+
+        int numMasks = 0;
+        if (!noMasks){
+            for (Camera &cam : inputData.cameras){
+                cam.maskPath = findMaskPath(cam.filePath, projectPath);
+                if (!cam.maskPath.empty()) numMasks++;
+            }
+        }
+        if (numMasks > 0) std::cout << "Found " << numMasks << " masks" << std::endl;
 
         // ---- Resolve the resource-aware process contract --------------------
         rc::SceneInfo scene;
@@ -138,11 +161,9 @@ int main(int argc, char *argv[]){
             scene.repWidth = inputData.cameras[0].width;
             scene.repHeight = inputData.cameras[0].height;
         }
-        rc::HardwareInfo hw = rc::detectHardware(device == torch::kCUDA);
-        // detectHardware only knows CUDA-vs-not; label the actual compute backend so the
-        // contract banner doesn't say "CPU-only" on a Metal/MPS run (uniform across backends).
-        if (device == torch::kMPS) hw.accelerator = "Metal/MPS";
-        else if (device == torch::kCPU) hw.accelerator = "CPU-only";
+        rc::HardwareInfo hwInfo = rc::detectHardware(device == torch::kCUDA);
+        // detectHardware only knows CUDA-vs-not; label the actual compute backend.
+        if (device == torch::kMPS) hwInfo.accelerator = "Metal/MPS";
 
         rc::Overrides cliOv;
         if (result.count("profile") && !result["profile"].as<std::string>().empty()){
@@ -154,16 +175,14 @@ int main(int argc, char *argv[]){
         if (result.count("vram-budget-mb") && result["vram-budget-mb"].as<long long>() > 0){
             cliOv.vramBudgetMB = result["vram-budget-mb"].as<long long>(); cliOv.vramBudgetMB_set = true;
         }
-        if (result.count("max-splats") && result["max-splats"].as<long long>() > 0){
-            cliOv.maxGaussians = result["max-splats"].as<long long>(); cliOv.maxGaussians_set = true;
-        }
-        if (result.count("image-store") && !result["image-store"].as<std::string>().empty()){
-            cliOv.imageStore = result["image-store"].as<std::string>(); cliOv.imageStore_set = true;
+        // Only an explicit --max-gaussians feeds the contract (incl. 0 = unlimited);
+        // its 5M default is the fallback when the contract has no opinion (see below).
+        if (result.count("max-gaussians")){
+            cliOv.maxGaussians = maxGaussians; cliOv.maxGaussians_set = true;
         }
         if (result.count("min-render-px") && result["min-render-px"].as<int>() > 0){
             cliOv.minRenderPx = result["min-render-px"].as<int>(); cliOv.minRenderPx_set = true;
         }
-        // The pre-existing -d/--downscale-factor flag feeds the contract as a CLI override.
         if (result.count("downscale-factor")){
             cliOv.downscaleFactor = downScaleFactor; cliOv.downscaleFactor_set = true;
         }
@@ -178,16 +197,22 @@ int main(int argc, char *argv[]){
             if (!err.empty()) std::cerr << "WARNING: contract file ignored: " << err << std::endl;
         }
 
-        rc::Contract contract = rc::resolvePolicy(hw, scene, cliOv, envOv, jsonOv);
-        rc::printContract(contract, hw, scene);
+        rc::Contract contract = rc::resolvePolicy(hwInfo, scene, cliOv, envOv, jsonOv);
+        rc::printContract(contract, hwInfo, scene);
 
-        const float effectiveDownscale = contract.downscaleFromContract ? contract.downscaleFactor : downScaleFactor;
-        const bool storeU8 = contract.imageStore == rc::ImageStore::U8;
+        const float effectiveDownscale = contract.downscaleFromContract ? (std::max)(contract.downscaleFactor, 1.0f) : downScaleFactor;
+        // Without an explicit cap, upstream's --max-gaussians default (5M) applies; a VRAM-derived
+        // ("auto") cap may only tighten it. Explicit cli/env/json/profile values are used as-is.
+        long long capG = contract.maxGaussians;
+        const std::string &capSrc = contract.source["max_gaussians"];
+        if (capSrc == "default") capG = maxGaussians;
+        else if (capSrc == "auto") capG = (std::min)(capG, static_cast<long long>(maxGaussians));
+        const int effectiveMaxGaussians = static_cast<int>((std::min)(capG, static_cast<long long>(std::numeric_limits<int>::max())));
 
-        // Quality guard (RESULTS.md Finding #2): over-downscaling small images diverges.
+        // Quality guard: over-downscaling small images diverges.
         if (contract.minRenderPx > 0 && scene.repWidth > 0){
             int longSide = (std::max)(scene.repWidth, scene.repHeight);
-            int renderLong = static_cast<int>(longSide / (std::max)(effectiveDownscale, 1.0f));
+            int renderLong = static_cast<int>(longSide / effectiveDownscale);
             if (renderLong < contract.minRenderPx){
                 std::cerr << "WARNING: render long side ~" << renderLong << " px < min-render-px "
                           << contract.minRenderPx << " (downscale " << effectiveDownscale
@@ -196,22 +221,61 @@ int main(int argc, char *argv[]){
             }
         }
 
-        parallel_for(inputData.cameras.begin(), inputData.cameras.end(), [&effectiveDownscale, &storeU8](Camera &cam){
-            cam.loadImage(effectiveDownscale, storeU8);
-        });
+        // Images are preprocessed once into a compressed cache (saving to disk next to the scene
+        // past its cap) and decoded on demand while training. Cap: 90% of physical RAM, or an
+        // explicit RAM budget (CLI/env/JSON/profile) minus the runtime baseline.
+        uint64_t cacheCap = physicalRamBytes() / 10 * 9;
+        if (contract.source["ram_budget_mb"] != "auto" && contract.ramBudgetMB > 0){
+            long long mb = (std::max)(contract.ramBudgetMB - rc::RUNTIME_BASELINE_MB, 256LL);
+            cacheCap = (std::min)(cacheCap, static_cast<uint64_t>(mb) * 1024 * 1024);
+        }
+        ImageStore imageStore(cacheCap, sceneDir);
+        imageStore.prepare(inputData.cameras, effectiveDownscale, numDownscales);
 
         // Withhold a validation camera if necessary
         auto t = inputData.getCameras(validate, valImage);
         std::vector<Camera> cams = std::get<0>(t);
         Camera *valCam = std::get<1>(t);
 
+        // Discard cameras that see none of the sparse points
+        {
+            torch::Tensor xyz = inputData.points.xyz;
+            std::vector<Camera> kept;
+            kept.reserve(cams.size());
+            for (Camera &cam : cams){
+                torch::Tensor R = cam.camToWorld.index({Slice(None, 3), Slice(None, 3)});
+                torch::Tensor T = cam.camToWorld.index({Slice(None, 3), Slice(3, 4)});
+                R = torch::matmul(R, torch::diag(torch::tensor({1.0f, -1.0f, -1.0f})));
+                torch::Tensor pCam = torch::matmul(xyz - T.transpose(0, 1), R);
+                torch::Tensor z = pCam.index({Slice(), 2});
+                torch::Tensor px = pCam.index({Slice(), 0}) / z * cam.fx + cam.cx;
+                torch::Tensor py = pCam.index({Slice(), 1}) / z * cam.fy + cam.cy;
+                long long inView = ((z > 0.01f) & (px >= 0.0f) & (px < static_cast<float>(cam.width)) &
+                                    (py >= 0.0f) & (py < static_cast<float>(cam.height))).sum().item<int64_t>();
+                if (inView > 0){
+                    kept.push_back(cam);
+                }else{
+                    std::cout << "Discarding " << cam.filePath << " (no points in view)" << std::endl;
+                }
+            }
+            if (kept.empty()) throw std::runtime_error("No cameras see any sparse points");
+            cams = std::move(kept);
+        }
+
         Model model(inputData,
                     cams.size(),
-                    numDownscales, resolutionSchedule, shDegree, shDegreeInterval, 
-                    refineEvery, warmupLength, resetAlphaEvery, densifyGradThresh, densifySizeThresh, stopScreenSizeAt, splitScreenSize,
+                    numDownscales, resolutionSchedule, shDegree, shDegreeInterval,
+                    refineEvery, densifyFrom, densifyUntil, effectiveMaxGaussians,
+                    lossThresh,
                     numIters, keepCrs,
-                    device,
-                    contract.maxGaussians);
+                    device);
+        model.trainCams = &cams;
+        model.edgeGuidance = !result["no-edge-guidance"].as<bool>();
+
+        const int hw = (std::max)(1u, std::thread::hardware_concurrency());
+        const int decodeThreads = device == torch::kCPU ? (std::max)(1, hw / 4) : (std::max)(1, (std::min)(8, hw / 2));
+        ImagePipeline images(imageStore, device, decodeThreads);
+        model.images = &images;
 
         std::vector< size_t > camIndices( cams.size() );
         std::iota( camIndices.begin(), camIndices.end(), 0 );
@@ -225,24 +289,32 @@ int main(int argc, char *argv[]){
         }
 
         for (; step <= numIters; step++){
+            auto stepStart = std::chrono::steady_clock::now();
             Camera& cam = cams[ camsIter.next() ];
 
-            model.optimizersZeroGrad();
-
-            torch::Tensor rgb = model.forward(cam, step);
-            torch::Tensor gt = cam.getImageToDevice(model.getDownscaleFactor(step), device);
-
-            torch::Tensor mainLoss = model.mainLoss(rgb, gt, ssimWeight);
-            mainLoss.backward();
-            
-            if (step % displayStep == 0) {
-                const float percentage = static_cast<float>(step) / numIters;
-                std::cout << "Step " << step << ": " << mainLoss.item<float>() << " (" << floor(percentage * 100) << "%)" <<  std::endl;
+            // Keep the decoders ahead of the training loop
+            for (int k = 0; k < images.prefetchTarget(); k++){
+                images.request(cams[camsIter.peek(k)], model.getDownscaleFactor(step + 1 + k));
             }
 
-            model.optimizersStep();
-            model.schedulersStep(step);
+            torch::Tensor rgb = model.forward(cam, step);
+            FrameLease frame = images.acquire(cam, model.getDownscaleFactor(step));
+            torch::Tensor gt = frame->image;
+            torch::Tensor mask = frame->mask;
+
+            torch::Tensor mainLoss = model.mainLoss(rgb, gt, mask, ssimWeight);
+            mainLoss.backward();
+            frame.reset();
+
+            if (step % displayStep == 0) {
+                const float percentage = static_cast<float>(step) / numIters;
+                std::cout << "Step " << step << ": " << mainLoss.item<float>() << " [" << floor(percentage * 100) << "%]" <<  std::endl;
+            }
+
             model.afterTrain(step);
+            model.optimizerStepCadence(step);
+            model.schedulersStep(step);
+            images.noteTrainStep(std::chrono::duration<double>(std::chrono::steady_clock::now() - stepStart).count());
 
             if (saveEvery > 0 && step % saveEvery == 0){
                 fs::path p(outputScene);
@@ -270,25 +342,36 @@ int main(int argc, char *argv[]){
 #endif
         }
 
-        inputData.saveCameras((fs::path(outputScene).parent_path() / "cameras.json").string(), keepCrs);
+        if (!outputCameras.empty()) inputData.saveCameras(outputCameras, keepCrs);
         model.save(outputScene, numIters);
         // model.saveDebugPly("debug.ply", numIters);
 
-        // Diagnostic: real MPS allocator memory vs OS phys_footprint (they differ —
-        // phys_footprint over-counts transient Metal scratch). current = live tensors; driver =
-        // total the Metal driver has reserved (the figure that pressures the 16 GB ceiling).
+#ifdef USE_MPS
+        // Diagnostic: real MPS allocator memory (phys_footprint over-counts transient Metal scratch).
         if (device == torch::kMPS){
             const auto &mps = at::detail::getMPSHooks();
             std::cout << "MPS memory: current allocated "
                       << mps.getCurrentAllocatedMemory() / (1024 * 1024) << " MB, driver allocated "
                       << mps.getDriverAllocatedMemory() / (1024 * 1024) << " MB" << std::endl;
         }
+#endif
 
         // Validate
         if (valCam != nullptr){
             torch::Tensor rgb = model.forward(*valCam, numIters);
-            torch::Tensor gt = valCam->getImageToDevice(model.getDownscaleFactor(numIters), device);
-            std::cout << valCam->filePath << " validation loss: " << model.mainLoss(rgb, gt, ssimWeight).item<float>() << std::endl; 
+            FrameLease frame = images.acquire(*valCam, model.getDownscaleFactor(numIters));
+            torch::Tensor gt = frame->image;
+            torch::Tensor valMask = frame->mask;
+            std::cout << valCam->filePath << " validation loss: " << model.mainLoss(rgb, gt, valMask, ssimWeight).item<float>() << std::endl;
+
+            torch::Tensor gtF = toUnitFloat(gt);
+            torch::Tensor mse;
+            if (valMask.defined() && valMask.numel() > 0){
+                mse = (valMask.unsqueeze(-1) * (rgb - gtF).pow(2)).sum() / (valMask.sum() * gtF.size(2) + 1e-8f);
+            }else{
+                mse = (rgb - gtF).pow(2).mean();
+            }
+            std::cout << valCam->filePath << " validation PSNR: " << (10.0f * torch::log10(1.0f / mse)).item<float>() << std::endl;
         }
     }catch(const std::exception &e){
         std::cerr << e.what() << std::endl;

@@ -1,24 +1,23 @@
 #include <filesystem>
 #include <nlohmann/json.hpp>
 #include "input_data.hpp"
-#include "cv_utils.hpp"
 
 namespace fs = std::filesystem;
 using namespace torch::indexing;
 using json = nlohmann::json;
 
 namespace ns{ InputData inputDataFromNerfStudio(const std::string &projectRoot); }
-namespace cm{ InputData inputDataFromColmap(const std::string &projectRoot, const std::string& imageSourcePath); }
+namespace cm{ InputData inputDataFromColmap(const std::string &projectRoot); }
 namespace osfm { InputData inputDataFromOpenSfM(const std::string &projectRoot); }
 namespace omvg { InputData inputDataFromOpenMVG(const std::string &projectRoot); }
 
-InputData inputDataFromX(const std::string &projectRoot, const std::string& colmapImageSourcePath){
+InputData inputDataFromX(const std::string &projectRoot){
     fs::path root(projectRoot);
 
     if (fs::exists(root / "transforms.json")){
         return ns::inputDataFromNerfStudio(projectRoot);
     }else if (fs::exists(root / "sparse") || fs::exists(root / "cameras.bin")){
-        return cm::inputDataFromColmap(projectRoot, colmapImageSourcePath);
+        return cm::inputDataFromColmap(projectRoot);
     }else if (fs::exists(root / "reconstruction.json")){
         return osfm::inputDataFromOpenSfM(projectRoot);
     }else if (fs::exists(root / "opensfm" / "reconstruction.json")){
@@ -37,107 +36,29 @@ torch::Tensor Camera::getIntrinsicsMatrix(){
                           {0.0f, 0.0f, 1.0f}}, torch::kFloat32);
 }
 
-void Camera::loadImage(float downscaleFactor, bool storeU8){
-    // Populates image and K, then updates the camera parameters
-    // Caution: this function has destructive behaviors
-    // and should be called only once
-    if (image.numel()) throw std::runtime_error("loadImage already called");
-    storedU8 = storeU8;
-    std::cout << "Loading " << filePath << std::endl;
-
-    cv::Mat cImg = imreadRGB(filePath);
-    
-    float rescaleF = 1.0f;
-    // If camera intrinsics don't match the image dimensions 
-    if (cImg.rows != height || cImg.cols != width){
-        rescaleF = static_cast<float>(cImg.rows) / static_cast<float>(height);
-    }
-    fx *= rescaleF;
-    fy *= rescaleF;
-    cx *= rescaleF;
-    cy *= rescaleF;
-
-    if (downscaleFactor > 1.0f){
-        float scaleFactor = 1.0f / downscaleFactor;
-        cv::resize(cImg, cImg, cv::Size(), scaleFactor, scaleFactor, cv::INTER_AREA);
-        fx *= scaleFactor;
-        fy *= scaleFactor;
-        cx *= scaleFactor;
-        cy *= scaleFactor;
-    }
-
-    K = getIntrinsicsMatrix();
-    cv::Rect roi;
-
-    if (hasDistortionParameters()){
-        // Undistort
-        std::vector<float> distCoeffs = undistortionParameters();
-        cv::Mat cK = floatNxNtensorToMat(K);
-        cv::Mat newK = cv::getOptimalNewCameraMatrix(cK, distCoeffs, cv::Size(cImg.cols, cImg.rows), 0, cv::Size(), &roi);
-
-        cv::Mat undistorted = cv::Mat::zeros(cImg.rows, cImg.cols, cImg.type());
-        cv::undistort(cImg, undistorted, cK, distCoeffs, newK);
-        
-        image = storeU8 ? imageToU8Tensor(undistorted) : imageToTensor(undistorted);
-        K = floatNxNMatToTensor(newK);
-    }else{
-        roi = cv::Rect(0, 0, cImg.cols, cImg.rows);
-        image = storeU8 ? imageToU8Tensor(cImg) : imageToTensor(cImg);
-    }
-
-    // Crop to ROI
-    image = image.index({Slice(roi.y, roi.y + roi.height), Slice(roi.x, roi.x + roi.width), Slice()});
-
-    // Update parameters
-    height = image.size(0);
-    width = image.size(1);
-    fx = K[0][0].item<float>();
-    fy = K[1][1].item<float>();
-    cx = K[0][2].item<float>();
-    cy = K[1][2].item<float>();
-}
-
-torch::Tensor Camera::getImage(int downscaleFactor){
-    // `image` may be stored as uint8 [0,255] (resource-aware u8 store) or float [0,1].
-    // getImage always returns a float [0,1] tensor.
-    auto toF32 = [this](const torch::Tensor &t) -> torch::Tensor {
-        return storedU8 ? (t.toType(torch::kFloat32) / 255.0f) : t;
-    };
-
-    if (downscaleFactor <= 1) return toF32(image);
-    else{
-        if (imagePyramids.find(downscaleFactor) != imagePyramids.end()){
-            return imagePyramids[downscaleFactor];
-        }
-
-        // Rescale, store and return (pyramids are cached as float; they are small).
-        cv::Mat cImg = tensorToImage(toF32(image));
-        cv::resize(cImg, cImg, cv::Size(cImg.cols / downscaleFactor, cImg.rows / downscaleFactor), 0.0, 0.0, cv::INTER_AREA);
-        torch::Tensor t = imageToTensor(cImg);
-        imagePyramids[downscaleFactor] = t;
-        return t;
-    }
-}
-
-torch::Tensor Camera::getImageToDevice(int downscaleFactor, const torch::Device &device){
-    // Hot-path helper for the training loop. With the uint8 host store and no
-    // downscale (the common case for most of training), copy the small uint8
-    // tensor to the device and convert there — this avoids allocating a fresh
-    // full-res float32 tensor on the CPU every iteration and shrinks the H2D
-    // copy 4x. All other cases defer to getImage() (f32, or cached f32 pyramids).
-    if (storedU8 && downscaleFactor <= 1){
-        return image.to(device).toType(torch::kFloat32) / 255.0f;
-    }
-    return getImage(downscaleFactor).to(device);
-}
-
 bool Camera::hasDistortionParameters(){
-    return k1 != 0.0f || k2 != 0.0f || k3 != 0.0f || p1 != 0.0f || p2 != 0.0f;
+    return k1 != 0.0f || k2 != 0.0f || k3 != 0.0f || k4 != 0.0f || k5 != 0.0f || k6 != 0.0f || p1 != 0.0f || p2 != 0.0f;
 }
 
-std::vector<float> Camera::undistortionParameters(){
-    std::vector<float> p = { k1, k2, p1, p2, k3, 0.0f, 0.0f, 0.0f };
-    return p;
+std::string findMaskPath(const std::string &imagePath, const std::string &projectRoot){
+    static const char *folders[] = { "masks", "mask", "segmentation", "dynamic_masks" };
+    static const char *extensions[] = { ".png", ".jpg", ".jpeg", ".mask.png" };
+
+    fs::path img(imagePath);
+    std::string stem = img.stem().string();
+    std::string name = img.filename().string();
+
+    for (const char *folder : folders){
+        fs::path dir = fs::path(projectRoot) / folder;
+        if (!fs::exists(dir) || !fs::is_directory(dir)) continue;
+        for (const char *ext : extensions){
+            fs::path cand = dir / (stem + ext);
+            if (fs::exists(cand)) return cand.string();
+            cand = dir / (name + ext);
+            if (fs::exists(cand)) return cand.string();
+        }
+    }
+    return "";
 }
 
 std::tuple<std::vector<Camera>, Camera *> InputData::getCameras(bool validate, const std::string &valImage){
@@ -173,7 +94,7 @@ std::tuple<std::vector<Camera>, Camera *> InputData::getCameras(bool validate, c
 
 void InputData::saveCameras(const std::string &filename, bool keepCrs){
     json j = json::array();
-    
+
     for (size_t i = 0; i < cameras.size(); i++){
         Camera &cam = cameras[i];
 
@@ -187,7 +108,7 @@ void InputData::saveCameras(const std::string &filename, bool keepCrs){
 
         torch::Tensor R = cam.camToWorld.index({Slice(None, 3), Slice(None, 3)});
         torch::Tensor T = cam.camToWorld.index({Slice(None, 3), Slice(3,4)}).squeeze();
-        
+
         // Flip z and y
         R = torch::matmul(R, torch::diag(torch::tensor({1.0f, -1.0f, -1.0f})));
 
@@ -206,7 +127,7 @@ void InputData::saveCameras(const std::string &filename, bool keepCrs){
         camera["rotation"] = rotation;
         j.push_back(camera);
     }
-    
+
     std::ofstream of(filename);
     of << j;
     of.close();

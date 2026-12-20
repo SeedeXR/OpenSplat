@@ -64,10 +64,10 @@ OpenSplat/
 | Folder | Files | Responsibility |
 | ------ | ----- | -------------- |
 | `src/app` | `opensplat.*`, `simple_trainer.cpp`, `visualizer.*` | CLI entry points, training driver, optional viewer. |
-| `src/io` | `input_data.*`, `colmap.*`, `nerfstudio.*`, `opensfm.*`, `openmvg.*`, `point_io.*` | Read datasets (COLMAP/Nerfstudio/OpenSfM/OpenMVG) + point clouds → `InputData`. |
-| `src/model` | `model.*`, `spherical_harmonics.*`, `optim_scheduler.*`, `kdtree_tensor.*` | Gaussian model, SH color, optimizer scheduling, KD-tree. |
+| `src/io` | `input_data.*`, `colmap.*`, `nerfstudio.*`, `opensfm.*`, `openmvg.*`, `point_io.*`, `zip_utils.*`, `undistort.*`, `image_store.*`, `image_pipeline.*` | Read datasets (COLMAP/Nerfstudio/OpenSfM/OpenMVG, or a `.zip`) + point clouds → `InputData`; preprocess images into a compressed cache and decode them on demand. |
+| `src/model` | `model.*`, `spherical_harmonics.*`, `rad.*`, `kdtree_tensor.*` | Gaussian model (densify/prune, LR schedule), SH color, `.rad` export, KD-tree. |
 | `src/render` | `project_gaussians.*`, `rasterize_gaussians.*`, `ssim.*`, `gsplat.hpp`, `tile_bounds.hpp` | Project/rasterize Gaussians, SSIM loss; `gsplat.hpp` selects the backend. |
-| `src/common` | `cv_utils.*`, `utils.*`, `tensor_math.*`, `constants.hpp`, `resource.*` | OpenCV helpers, utilities, tensor math, constants, and the resource-aware **process contract** (`resource.hpp/.cpp` — host detection + RAM/VRAM/Gaussian-budget policy; cross-platform Linux+macOS). |
+| `src/common` | `cv_utils.*`, `utils.hpp`, `tensor_math.*`, `constants.hpp`, `sysinfo.*`, `resource.*` | OpenCV helpers, utilities, tensor math, constants, RAM/PID queries (`sysinfo`), and the resource-aware **process contract** (`resource.hpp/.cpp` — host detection + RAM/VRAM/Gaussian-budget policy; cross-platform Linux+macOS). |
 
 ## How the build resolves includes after the move
 

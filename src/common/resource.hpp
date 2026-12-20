@@ -21,9 +21,6 @@
 
 namespace rc {
 
-enum class ImageStore { F32, U8 };
-std::string imageStoreName(ImageStore s);
-
 // Detected host capabilities.
 struct HardwareInfo {
     long long ramTotalMB = 0;
@@ -42,7 +39,6 @@ struct Overrides {
     long long ramBudgetMB = 0; bool ramBudgetMB_set = false;
     long long vramBudgetMB = 0;bool vramBudgetMB_set = false;
     long long maxGaussians = 0;bool maxGaussians_set = false;
-    std::string imageStore;    bool imageStore_set = false;   // "f32" | "u8" | "auto"
     int minRenderPx = 0;       bool minRenderPx_set = false;
     float downscaleFactor = 0; bool downscaleFactor_set = false;
 };
@@ -60,12 +56,11 @@ struct Contract {
     long long ramBudgetMB = 0;
     long long vramBudgetMB = 0;
     long long maxGaussians = 0;            // 0 => unbounded
-    ImageStore imageStore = ImageStore::F32;
     int minRenderPx = 400;                 // quality guard (see RESULTS.md Finding #2)
     float downscaleFactor = 1.0f;
     bool downscaleFromContract = false;    // true => contract dictates downscale
     // diagnostics
-    long long estPreloadRamMB = 0;         // host RAM to hold all images in chosen store
+    long long estPreloadRamMB = 0;         // host RAM to hold all decoded (uint8) images; upper bound for the compressed cache
     long long estVramAtCapMB = 0;          // VRAM the gaussian cap would occupy
     std::map<std::string, std::string> source;  // key -> winning source
 };

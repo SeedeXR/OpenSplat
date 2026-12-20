@@ -1,17 +1,15 @@
 # 💦 OpenSplat
 
+> **📢 OpenSplat has joined the [WebODM](https://github.com/WebODM) ecosystem!**
+
 A free and open source implementation of 3D [gaussian splatting](https://www.youtube.com/watch?v=HVv_IQKlafQ) written in C++, focused on being portable, lean and fast.
 
 <img src="https://github.com/pierotofy/OpenSplat/assets/1951843/c9327c7c-31ad-402d-a5a5-04f7602ca5f5" width="49%" />
 <img src="https://github.com/pierotofy/OpenSplat/assets/1951843/eba4ae75-2c88-4c9e-a66b-608b574d085f" width="49%" />
 
-OpenSplat takes camera poses + sparse points in [COLMAP](https://colmap.github.io/), [OpenSfM](https://github.com/mapillary/OpenSfM), [ODM](https://github.com/OpenDroneMap/ODM),  [OpenMVG](https://github.com/OpenMVG/OpenMVG) or [nerfstudio](https://docs.nerf.studio/quickstart/custom_dataset.html) project format and computes a [scene file](https://drive.google.com/file/d/12lmvVWpFlFPL6nxl2e2d-4u4a31RCSKT/view?usp=sharing) (.ply or .splat) that can be later imported for [viewing](https://antimatter15.com/splat/?url=https://splat.uav4geo.com/banana.splat), editing and rendering in other [software](https://github.com/MrNeRF/awesome-3D-gaussian-splatting?tab=readme-ov-file#open-source-implementations).
+OpenSplat takes camera poses + sparse points in [ODX](https://github.com/WebODM/ODX), [OpenSfM](https://github.com/OpenSfM/OpenSfM), [COLMAP](https://colmap.github.io/), [OpenMVG](https://github.com/OpenMVG/OpenMVG) or [nerfstudio](https://docs.nerf.studio/quickstart/custom_dataset.html) project format and computes a [scene file](https://drive.google.com/file/d/12lmvVWpFlFPL6nxl2e2d-4u4a31RCSKT/view?usp=sharing) (.ply, .splat, .spz, or .rad) that can be later imported for [viewing](https://antimatter15.com/splat/?url=https://splat.uav4geo.com/banana.splat), editing and rendering in other [software](https://github.com/MrNeRF/awesome-3D-gaussian-splatting?tab=readme-ov-file#open-source-implementations).
 
 Graphics card recommended, but not required! OpenSplat runs the fastest on NVIDIA, AMD and Apple (Metal) GPUs, but can also run entirely on the CPU (~100x slower).
-
-Commercial use allowed and encouraged under the terms of the [AGPLv3](https://www.tldrlegal.com/license/gnu-affero-general-public-license-v3-agpl-3-0). ✅
-
-We even have a [song](https://youtu.be/1bma7XJkoDM) 🎵
 
 ## Documentation
 
@@ -135,6 +133,7 @@ You will also need to install Xcode and the Xcode command line tools to compile 
 1. Install Xcode from the Apple App Store.
 2. Install the command line tools with `xcode-select --install`. This might do nothing on your machine.
 3. If `xcode-select --print-path` prints `/Library/Developer/CommandLineTools`,then run `sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer`.
+4. On recent Xcode versions the Metal toolchain is a separate download. If `xcrun -sdk macosx metal --version` fails, run `xcodebuild -downloadComponent MetalToolchain`.
 
 Then run:
 
@@ -142,11 +141,11 @@ Then run:
 git clone https://github.com/pierotofy/OpenSplat OpenSplat
 cd OpenSplat
 mkdir build && cd build
-cmake -DCMAKE_PREFIX_PATH=/path/to/libtorch/ -DGPU_RUNTIME=MPS .. && make -j$(sysctl -n hw.logicalcpu)
+cmake -DCMAKE_PREFIX_PATH=/path/to/libtorch/ .. && make -j$(sysctl -n hw.logicalcpu)
 ./opensplat
 ```
 
-If building CPU-only, remove `-DGPU_RUNTIME=MPS`.
+On macOS `GPU_RUNTIME` defaults to `MPS` (metal acceleration). If the Metal compiler isn't available, the build automatically falls back to CPU. To force a CPU-only build, pass `-DGPU_RUNTIME=CPU`.
 
 :warning: You will probably get a *libc10.dylib can’t be opened because Apple cannot check it for malicious software* error on first run. Open **System Settings** and go to **Privacy & Security** and find the **Allow** button. You might need to repeat this several times until all torch libraries are loaded.
 
@@ -224,9 +223,9 @@ cd build
 ./opensplat /path/to/banana -n 2000
 ```
 
-The program will generate an output `splat.ply` file which can then be dragged and dropped in one of the many [viewers](https://github.com/MrNeRF/awesome-3D-gaussian-splatting?tab=readme-ov-file#viewers) such as  https://playcanvas.com/viewer. You can also edit/cleanup the scene using https://playcanvas.com/supersplat/editor. The program will also output a `cameras.json` file in the same directory which can be used by some viewers.
+The program will generate an output `splat.ply` file which can then be dragged and dropped in one of the many [viewers](https://github.com/MrNeRF/awesome-3D-gaussian-splatting?tab=readme-ov-file#viewers) such as  https://playcanvas.com/viewer. You can also edit/cleanup the scene using https://playcanvas.com/supersplat/editor. The program can also output a cameras JSON via `--output-cameras cameras.json`.
 
-To run on your own data, choose the path to an existing [COLMAP](https://colmap.github.io/), [OpenSfM](https://github.com/mapillary/OpenSfM), [ODM](https://github.com/OpenDroneMap/ODM) or [nerfstudio](https://docs.nerf.studio/quickstart/custom_dataset.html) project. The project must have sparse points included (random initialization is not supported, see https://github.com/pierotofy/OpenSplat/issues/7).
+To run on your own data, choose the path to an existing [COLMAP](https://colmap.github.io/), [OpenSfM](https://github.com/mapillary/OpenSfM), [ODX](https://github.com/WebODM/ODX) or [nerfstudio](https://docs.nerf.studio/quickstart/custom_dataset.html) project. The project must have sparse points included (random initialization is not supported, see https://github.com/pierotofy/OpenSplat/issues/7).
 
 There's several parameters you can tune. To view the full list:
 
@@ -244,22 +243,21 @@ man opensplat
 ### Resource-aware options
 
 OpenSplat detects your host RAM, GPU VRAM and CPU at startup and resolves a
-**process contract** — it picks the host image store, a VRAM-bounded cap on the
-gaussian count, and (if needed) an image downscale, then prints the chosen
-policy. You can override any decision; precedence is
+**process contract** — it picks a VRAM-bounded cap on the gaussian count, the RAM
+cap of the compressed image cache (when you set a budget), and any explicit image
+downscale, then prints the chosen policy. You can override any decision; precedence is
 **CLI flag › `OPENSPLAT_*` env var › `--contract` JSON › `--profile` › auto-detect**.
 
 ```bash
 # Fit a low-RAM machine and bound VRAM, write a compressed splat:
-./opensplat /path/to/scene --profile 4gb --max-splats 1000000 -o out.splat
+./opensplat /path/to/scene --profile 4gb --max-gaussians 1000000 -o out.splat
 ```
 
 | Option | Purpose |
 |---|---|
 | `--profile auto\|2gb\|4gb\|6gb\|8gb\|full-throttle` | RAM budget preset (`auto` sizes from the machine) |
-| `--max-splats N` | Hard cap on gaussian count to bound VRAM (`0` = unbounded) |
-| `--image-store auto\|f32\|u8` | Host image store; `u8` uses ~4× less RAM, bit-identical to `f32` |
-| `--ram-budget-mb` / `--vram-budget-mb` | Explicit budgets in MB |
+| `--max-gaussians N` | Cap on gaussian count to bound VRAM (`0` = unbounded; default 5M unless the contract derives one from VRAM) |
+| `--ram-budget-mb` / `--vram-budget-mb` | Explicit budgets in MB (RAM caps the image cache, which spills to disk past it) |
 | `--min-render-px` | Warn before over-downscaling destabilizes training (default 400) |
 | `--contract file.json` | Pin a full policy from a file |
 
@@ -283,8 +281,18 @@ To generate compressed splats (.splat files), use the `-o` option:
 You can resume training of a .PLY file by using the `--resume` option:
 
 ```bash
-./opensplat /path/to/banana --resume ./splat.ply
+./opensplat /path/to/banana --resume /path/to/splat.ply
 ```
+
+### Image Masks
+
+You can exclude parts of your images by adding 2D masks. Place them in a `masks` folder (also recognized: `mask`, `segmentation`, `dynamic_masks`) inside your project, named after each image (e.g. `images/IMG_001.JPG` → `masks/IMG_001.png`). Masks are grayscale images matching the input dimensions: white marks pixels to keep, black pixels to ignore.
+
+When masks are found they are applied automatically. Use `--no-masks` to ignore them.
+
+### Coordinate Reference System
+
+By default OpenSplat preserves the input coordinate reference system of the model. If you want to automatically center the result so that it displays nicely in most viewers, use `--center`.
 
 ### AMD GPU Notes
 
@@ -323,10 +331,12 @@ A single gaussian takes ~2000 bytes of memory, so currenly you need ~2GB of GPU 
 
 ## Credits
 
-The methods used in OpenSplat are originally based on [splatfacto](https://docs.nerf.studio/nerfology/methods/splat.html).
+The methods used in OpenSplat are originally based on [splatfacto](https://docs.nerf.studio/nerfology/methods/splat.html), but have been modified substantially.
+
+The fused L1 + DSSIM is based on ideas from [Optimized Fully Fused Differentiable SSIM](https://github.com/MrNeRF/optimized-fused-ssim).
 
 ## License
 
-The code in this repository, unless otherwise noted, is licensed under the AGPLv3.
+The code in this repository, unless otherwise noted, is licensed under the [AGPLv3](https://www.tldrlegal.com/license/gnu-affero-general-public-license-v3-agpl-3-0).
 
 The code from [splatfacto](https://docs.nerf.studio/nerfology/methods/splat.html) is originally licensed under the Apache 2.0 license and is © 2023 The Nerfstudio Team.

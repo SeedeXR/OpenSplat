@@ -28,15 +28,11 @@ TEST_CASE("REG: calibrated constants are pinned (re-measure before changing)") {
     CHECK(VRAM_BASELINE_MB == 600);
 }
 
-TEST_CASE("REG: the four desktop RAM profiles pick the documented image store") {
+TEST_CASE("REG: RAM profiles keep full resolution (the image cache spills to disk)") {
     auto prof = [](const char *p) { Overrides o; o.profile = p; o.profile_set = true; return o; };
-    // A 128x(1920x1080) scene: f32 preload ~ 3220 MB images (+1400 baseline).
-    // 2gb/4gb budgets force u8; 6gb/8gb keep the fast f32 path
-    // (u8 preload ~805 MB + 1400 baseline = 2205 MB fits within 0.85*6144).
-    CHECK(resolvePolicy(host(2048, 4096), bigScene(), prof("2gb"), Overrides{}, Overrides{}).imageStore == ImageStore::U8);
-    CHECK(resolvePolicy(host(4096, 4096), bigScene(), prof("4gb"), Overrides{}, Overrides{}).imageStore == ImageStore::U8);
-    CHECK(resolvePolicy(host(6144, 6144), bigScene(), prof("6gb"), Overrides{}, Overrides{}).imageStore == ImageStore::F32);
-    CHECK(resolvePolicy(host(8192, 8192), bigScene(), prof("8gb"), Overrides{}, Overrides{}).imageStore == ImageStore::F32);
+    CHECK(resolvePolicy(host(2048, 4096), bigScene(), prof("2gb"), Overrides{}, Overrides{}).downscaleFactor == 1.0f);
+    CHECK(resolvePolicy(host(4096, 4096), bigScene(), prof("4gb"), Overrides{}, Overrides{}).downscaleFactor == 1.0f);
+    CHECK(resolvePolicy(host(8192, 8192), bigScene(), prof("8gb"), Overrides{}, Overrides{}).downscaleFactor == 1.0f);
 }
 
 TEST_CASE("REG: gaussian cap formula == (vram - baseline)*0.85 / bytes-per-gaussian") {
@@ -58,11 +54,8 @@ TEST_CASE("REG: profile names are case-insensitive") {
 }
 
 TEST_CASE("REG: env var overrides parse with OPENSPLAT_ prefix") {
-    setenv("OPENSPLAT_MAX_SPLATS", "750000", 1);
-    setenv("OPENSPLAT_IMAGE_STORE", "u8", 1);
+    setenv("OPENSPLAT_MAX_GAUSSIANS", "750000", 1);
     Overrides e = overridesFromEnv();
     CHECK(e.maxGaussians_set); CHECK(e.maxGaussians == 750000);
-    CHECK(e.imageStore_set);   CHECK(e.imageStore == "u8");
-    unsetenv("OPENSPLAT_MAX_SPLATS");
-    unsetenv("OPENSPLAT_IMAGE_STORE");
+    unsetenv("OPENSPLAT_MAX_GAUSSIANS");
 }

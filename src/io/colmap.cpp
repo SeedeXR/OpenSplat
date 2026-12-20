@@ -8,7 +8,7 @@ using namespace torch::indexing;
 
 namespace cm{
 
-InputData inputDataFromColmap(const std::string &projectRoot, const std::string& colmapImageSourcePath){
+InputData inputDataFromColmap(const std::string &projectRoot){
     InputData ret;
     fs::path cmRoot(projectRoot);
 
@@ -68,6 +68,19 @@ InputData inputDataFromColmap(const std::string &projectRoot, const std::string&
             cam->k2 = readBinary<double>(camf);
             cam->p1 = readBinary<double>(camf);
             cam->p2 = readBinary<double>(camf);
+        }else if (model == FullOpenCV){
+            cam->fx = readBinary<double>(camf);
+            cam->fy = readBinary<double>(camf);
+            cam->cx = readBinary<double>(camf);
+            cam->cy = readBinary<double>(camf);
+            cam->k1 = readBinary<double>(camf);
+            cam->k2 = readBinary<double>(camf);
+            cam->p1 = readBinary<double>(camf);
+            cam->p2 = readBinary<double>(camf);
+            cam->k3 = readBinary<double>(camf);
+            cam->k4 = readBinary<double>(camf);
+            cam->k5 = readBinary<double>(camf);
+            cam->k6 = readBinary<double>(camf);
         }else{
             throw std::runtime_error("Unsupported camera model: " + std::to_string(model));
         }
@@ -112,10 +125,8 @@ InputData inputDataFromColmap(const std::string &projectRoot, const std::string&
             filePath += ch;
         }
 
-        if (colmapImageSourcePath.empty())
-            cam.filePath = (fs::path(projectRoot) / "images" / filePath).string();
-        else
-            cam.filePath = (fs::path(colmapImageSourcePath) / filePath).string();
+        // TODO: should "images" be an option?
+        cam.filePath = (fs::path(projectRoot) / "images" / filePath).string();
 
         unorientedPoses[i].index_put_({Slice(None, 3), Slice(None, 3)}, Rinv);
         unorientedPoses[i].index_put_({Slice(None, 3), Slice(3, 4)}, Tinv);
