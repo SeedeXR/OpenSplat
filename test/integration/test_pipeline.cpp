@@ -43,3 +43,17 @@ TEST_CASE("pipeline: ImageStore + ImagePipeline + Model train on CPU (data-gated
     CHECK(std::isfinite(r.finalLoss));
     CHECK(r.finalLoss >= 0.0f);
 }
+
+TEST_CASE("pipeline: --max-gaussians is a hard ceiling on CPU (data-gated)") {
+    if (!haveTestScene()) { MESSAGE("skipping: no COLMAP scene at '" << testScene() << "'"); return; }
+
+    TrainResult uncapped = trainShort(testScene(), torch::kCPU, 60, 0, 8.0f, 4);
+    long long growth = uncapped.finalGaussians - uncapped.initialGaussians;
+    if (growth < 100) { MESSAGE("skipping cap check: uncapped growth " << growth << " too small"); return; }
+
+    // A cap halfway into the growth must bind at the densify step that would cross it.
+    const int cap = static_cast<int>(uncapped.initialGaussians + growth / 2);
+    TrainResult capped = trainShort(testScene(), torch::kCPU, 60, cap, 8.0f, 4);
+    CHECK(std::isfinite(capped.finalLoss));
+    CHECK(capped.finalGaussians <= cap);
+}

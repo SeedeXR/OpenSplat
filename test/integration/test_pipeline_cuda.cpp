@@ -37,9 +37,7 @@ TEST_CASE("cuda: --max-gaussians limits growth (data-gated)") {
         return;
     }
     // A budget at the initial count blocks growth at every refine where the count is at/above it.
-    // Upstream's cap is soft once pruning frees budget (0 < budget < requested adds the whole
-    // request), so only assert it constrains growth relative to the uncapped run.
     TrainResult capped = trainShort(testScene(), torch::kCUDA, 300, (int)uncapped.initialGaussians);
     CHECK(std::isfinite(capped.finalLoss));
-    CHECK(capped.finalGaussians < uncapped.finalGaussians);
+    CHECK(capped.finalGaussians <= uncapped.initialGaussians);
 }

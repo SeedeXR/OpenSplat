@@ -463,13 +463,20 @@ void Model::densifyAndPrune(int step, const torch::Tensor &importanceScore, cons
     torch::Tensor splitMask = (maxScale > denseThresh * spatialLrScale) & (gradsAbs >= gradAbsThresh) & metricMask;
 
     if (maxGaussians > 0){
-        long long budget = maxGaussians - numPointsBefore;
-        long long requested = cloneMask.sum().item<int64_t>() + 2 * splitMask.sum().item<int64_t>();
-        if (requested > budget){
-            cloneMask &= importanceScore > (budget > 0 ? 5.0f : 1e30f);
-            if (budget <= 0){
-                splitMask &= torch::zeros_like(splitMask);
+        // Each clone adds one gaussian; each split adds two and removes its parent, also +1.
+        // Over budget, keep the highest-importance candidates so the cap is never crossed.
+        // ponytail: a starting point cloud already above the cap is not trimmed, only stopped from growing.
+        long long budget = (std::max)(maxGaussians - numPointsBefore, 0LL);
+        torch::Tensor candidates = cloneMask | splitMask;
+        if (candidates.sum().item<int64_t>() > budget){
+            torch::Tensor keep = torch::zeros_like(candidates);
+            if (budget > 0){
+                torch::Tensor idx = torch::where(candidates)[0];
+                torch::Tensor top = std::get<1>(importanceScore.index({idx}).topk(budget));
+                keep.index_put_({idx.index({top})}, true);
             }
+            cloneMask &= keep;
+            splitMask &= keep;
         }
     }
 
