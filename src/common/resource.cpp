@@ -259,9 +259,7 @@ Contract resolvePolicy(const HardwareInfo &hw, const SceneInfo &scene,
     c.maxGaussians = pickInt(&Overrides::maxGaussians_set, &Overrides::maxGaussians,
                              "max_gaussians", autoMax, full ? "profile" : (autoMax ? "auto" : "default"));
     if (c.maxGaussians < 0) c.maxGaussians = 0;
-    c.estVramAtCapMB = c.maxGaussians > 0
-        ? (long long)(c.maxGaussians * BYTES_PER_GAUSSIAN / (1024.0 * 1024.0)) + VRAM_BASELINE_MB
-        : 0;
+    c.estVramAtCapMB = vramAtCapMB(c.maxGaussians);
 
     // 6. min render px (quality guard)
     c.minRenderPx = (int)pickInt(&Overrides::minRenderPx_set, &Overrides::minRenderPx,

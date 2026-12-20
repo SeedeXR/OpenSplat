@@ -87,6 +87,11 @@ Contract resolvePolicy(const HardwareInfo &hw, const SceneInfo &scene,
 // Host MB to preload all images at the given bytes-per-channel-sample (1 or 4).
 long long preloadRamMB(const SceneInfo &scene, int bytesPerSample);
 
+// VRAM (MB) a gaussian cap would occupy; 0 for an unbounded (0) cap.
+inline long long vramAtCapMB(long long maxGaussians) {
+    return maxGaussians > 0 ? (long long)(maxGaussians * BYTES_PER_GAUSSIAN / (1024.0 * 1024.0)) + VRAM_BASELINE_MB : 0;
+}
+
 void printContract(const Contract &c, const HardwareInfo &hw, const SceneInfo &scene);
 
 } // namespace rc

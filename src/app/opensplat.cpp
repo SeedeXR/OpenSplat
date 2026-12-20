@@ -198,7 +198,6 @@ int main(int argc, char *argv[]){
         }
 
         rc::Contract contract = rc::resolvePolicy(hwInfo, scene, cliOv, envOv, jsonOv);
-        rc::printContract(contract, hwInfo, scene);
 
         const float effectiveDownscale = contract.downscaleFromContract ? (std::max)(contract.downscaleFactor, 1.0f) : downScaleFactor;
         // Without an explicit cap, upstream's --max-gaussians default (5M) applies; a VRAM-derived
@@ -208,6 +207,10 @@ int main(int argc, char *argv[]){
         if (capSrc == "default") capG = maxGaussians;
         else if (capSrc == "auto") capG = (std::min)(capG, static_cast<long long>(maxGaussians));
         const int effectiveMaxGaussians = static_cast<int>((std::min)(capG, static_cast<long long>(std::numeric_limits<int>::max())));
+        // Print the cap training will actually use (the contract alone leaves the default as 0).
+        contract.maxGaussians = effectiveMaxGaussians;
+        contract.estVramAtCapMB = rc::vramAtCapMB(effectiveMaxGaussians);
+        rc::printContract(contract, hwInfo, scene);
 
         // Quality guard: over-downscaling small images diverges.
         if (contract.minRenderPx > 0 && scene.repWidth > 0){
