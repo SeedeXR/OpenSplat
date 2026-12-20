@@ -1,6 +1,6 @@
 .\" Manpage for opensplat. Generated from man/opensplat.1.in by CMake
 .\" (version substituted at configure time). Edit the .in, not the build output.
-.TH OPENSPLAT 1 "June 2026" "OpenSplat @OPENSPLAT_MAN_VERSION@" "User Commands"
+.TH OPENSPLAT 1 "December 2026" "OpenSplat @OPENSPLAT_MAN_VERSION@" "User Commands"
 .SH NAME
 opensplat \- generate a 3D Gaussian Splatting scene from a photogrammetry project
 .SH SYNOPSIS
@@ -16,13 +16,13 @@ takes camera poses and sparse points from a
 .B OpenMVG
 or
 .B nerfstudio
-project and trains a 3D Gaussian Splatting model, writing a
-.B .ply
-or
-.B .splat
-scene file (plus a
-.B cameras.json
-alongside it).
+project (or a
+.B .zip
+of one) and trains a 3D Gaussian Splatting model, writing a
+.BR .ply ", " .splat ", " .spz " or " .rad
+scene file. Image masks found in a
+.BR masks/ ", " mask/ ", " segmentation/ " or " dynamic_masks/
+folder next to the images are applied automatically.
 .PP
 The
 .I project-path
@@ -78,12 +78,15 @@ The named profiles are
 Path to the project (also accepted as the first positional argument).
 .TP
 .BI \-o ", " \-\-output " path"
-Output scene file. A
-.B .ply
-or
-.B .splat
-extension selects the format. Default:
-.BR splat.ply .
+Output scene file. The extension
+.RB ( .ply ", " .splat ", " .spz ", " .rad )
+selects the format. Default:
+.B splat.ply
+next to the input project (not the current directory).
+.TP
+.BI \-\-output\-cameras " path"
+Also write the cameras as JSON to
+.IR path .
 .TP
 .BI \-s ", " \-\-save\-every " n"
 Save the scene every
@@ -93,12 +96,12 @@ steps. \-1 disables intermediate saves. Default: \-1.
 .BI \-\-resume " file.ply"
 Resume training from a previously saved PLY.
 .TP
-.BI \-\-colmap\-image\-path " path"
-Override the default image directory for COLMAP input.
+.B \-\-no\-masks
+Ignore image masks even when present.
 .SS Validation
 .TP
 .B \-\-val
-Withhold one camera and report its loss after training.
+Withhold one camera and report its loss and PSNR after training.
 .TP
 .BI \-\-val\-image " name"
 Filename of the image to withhold. Default:
@@ -108,8 +111,9 @@ Filename of the image to withhold. Default:
 Render the validation view every 10 steps into
 .IR dir .
 .TP
-.B \-\-keep\-crs
-Retain the input project's coordinate reference system in the output.
+.B \-\-center
+Center the model at the origin. By default the input project's coordinate
+reference system is kept.
 .SS Compute backend
 .TP
 .B \-\-cpu
@@ -127,31 +131,14 @@ Path to a JSON contract file (see
 .BR "CONTRACT FILE" ).
 .TP
 .BI \-\-ram\-budget\-mb " mb"
-Host RAM budget in MB. 0 = auto-detect.
+Host RAM budget in MB; caps the compressed image cache (which spills to disk
+beyond it). 0 = auto-detect.
 .TP
 .BI \-\-vram\-budget\-mb " mb"
-GPU VRAM budget in MB. 0 = auto-detect.
-.TP
-.BI \-\-max\-splats " n"
-Hard cap on the gaussian count to bound VRAM. 0 = unbounded. When auto, the cap
-is derived from the VRAM budget (roughly 2000 bytes per gaussian, with 15%
-headroom). Growth pauses at the first refinement past the cap; culling
-continues.
-.TP
-.BI \-\-image\-store " mode"
-Host image store:
-.BR auto ", " f32 " or " u8 .
-The
-.B u8
-store uses ~4x less host RAM and is bit-identical to
-.B f32
-(source images are 8-bit), at a small per-iteration conversion cost. Default:
-.B auto
-(picks
-.B u8
-when
-.B f32
-would not fit the RAM budget).
+GPU VRAM budget in MB; derives a gaussian cap (roughly 2000 bytes per gaussian,
+with 15% headroom) that can only lower
+.BR \-\-max\-gaussians .
+0 = auto-detect.
 .TP
 .BI \-\-min\-render\-px " px"
 Warn if the rendered image's long side falls below
@@ -169,7 +156,7 @@ Scale input images down by this factor before training. Default: 1.
 .BI \-\-num\-downscales " n"
 Number of progressive downscales; resolution doubles every
 .B \-\-resolution\-schedule
-steps. Default: 2.
+steps. Default: 0.
 .TP
 .BI \-\-resolution\-schedule " n"
 Double the working resolution every
@@ -192,34 +179,31 @@ Weight of the SSIM term in the loss (0 = L1 only). Default: 0.2.
 .SS Densification
 .TP
 .BI \-\-refine\-every " n"
-Split / duplicate / prune gaussians every
-.I n
-steps. Default: 100.
-.TP
-.BI \-\-warmup\-length " n"
-Begin refinement only after
+Densify / prune gaussians every
 .I n
 steps. Default: 500.
 .TP
-.BI \-\-reset\-alpha\-every " n"
-Reset gaussian opacities every
+.BI \-\-densify\-from " n"
+Start densifying after
 .I n
-refinements. Default: 30.
+steps. Default: 500.
 .TP
-.BI \-\-densify\-grad\-thresh " x"
-Positional-gradient threshold above which a gaussian is split/duplicated.
-Default: 0.0002.
-.TP
-.BI \-\-densify\-size\-thresh " x"
-Gaussians smaller than this are duplicated; larger ones are split. Default: 0.01.
-.TP
-.BI \-\-stop\-screen\-size\-at " n"
-Stop splitting on screen-space size after
+.BI \-\-densify\-until " n"
+Stop densifying after
 .I n
-steps. Default: 4000.
+steps. \-1 = min(15000, half of
+.BR \-\-num\-iters ).
+Default: \-1.
 .TP
-.BI \-\-split\-screen\-size " x"
-Split gaussians larger than this fraction of the screen. Default: 0.05.
+.BI \-\-loss\-thresh " x"
+High-error pixel threshold on the normalized L1 map used for multi-view
+scoring. Default: 0.1.
+.TP
+.B \-\-no\-edge\-guidance
+Disable Canny edge weighting of the densification importance.
+.TP
+.BI \-\-max\-gaussians " n"
+Maximum number of gaussians (0 = unlimited). Default: 5000000.
 .SS Information
 .TP
 .BR \-h ", " \-\-help

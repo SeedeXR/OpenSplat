@@ -20,8 +20,8 @@ via CLI flags, `OPENSPLAT_*` env vars, a JSON contract file, or a profile preset
 
 ## Source layout (`src/`)
 - [src/app](src/app): CLI entry points (`opensplat`, `simple_trainer`, optional `visualizer`).
-- [src/io](src/io): dataset/SfM loaders (COLMAP, Nerfstudio, OpenSfM, OpenMVG) + point-cloud IO.
-- [src/model](src/model): gaussian model, spherical harmonics, optimizer scheduling, KD-tree.
+- [src/io](src/io): dataset/SfM loaders (COLMAP, Nerfstudio, OpenSfM, OpenMVG, .zip), compressed image store/pipeline, point-cloud IO.
+- [src/model](src/model): gaussian model (densify/prune, LR schedule), spherical harmonics, .rad export, KD-tree.
 - [src/render](src/render): projection, rasterization, SSIM; `gsplat.hpp` selects the backend.
 - [src/common](src/common): cv/math/utility helpers + the resource-aware process contract (`resource.hpp`).
 - [rasterizer](rasterizer): CPU / CUDA-HIP / Metal rasterizer backends.
@@ -33,5 +33,5 @@ via CLI flags, `OPENSPLAT_*` env vars, a JSON contract file, or a profile preset
 
 ## Optional
 - [Tests](test): doctest unit/regression/integration suites (`-DOPENSPLAT_BUILD_TESTS=ON`).
-- [Scripts](scripts): `build.sh`, `fetch_test_data.sh`, `make_chunks.py`, `smoke.sh`, `benchmark.sh`.
+- [Scripts](scripts): `build.sh`, `fetch_test_data.sh`, `make_chunks.py`, `smoke.sh`, `benchmark.sh`, `bundle_macos.py` (self-contained macOS bundle).
 - [License: AGPLv3](LICENSE.txt).
